@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import csv
+from collections import deque
 import json
 import time
 import tempfile
@@ -238,6 +239,120 @@ for ver, rois in ((1, [[0.1, 0.1, 0.3, 0.3]]),
         json.dump({'version': ver, 'rois': rois}, f)
     win._load_session(p)
     check(f"loads a v{ver} session", len(win.roi_boxes) == 1)
+
+# --- MME shutter-cycle analysis ---------------------------------------------
+
+def mme_history(fs=30.0, t_open=10.0, ratio=1.8, t_closed=10.0, n=5):
+    """Square-ish MME transient: plateau, open (decay), recovery, plateau."""
+    t_cons = (ratio - 1.0) * t_open
+    t = np.arange(0.0, 3.0 + n * (t_open + t_closed) + 2.0, 1.0 / fs)
+    y = np.full_like(t, 100.0)
+    for k in range(n):
+        a = 3.0 + k * (t_open + t_closed)
+        f, g = a + t_open, a + t_open + t_cons
+        m = (t >= a) & (t < f)
+        y[m] = 40.0 + 60.0 * np.exp(-(t[m] - a) / 1.0)
+        y_f = 40.0 + 60.0 * np.exp(-t_open)
+        m = (t >= f) & (t < g)
+        y[m] = y_f + (100.0 - y_f) * (t[m] - f) / t_cons
+    return t, y + np.random.default_rng(2).normal(0, 0.5, t.size)
+
+
+win._clear_rois()
+mi = win._add_roi([0.40, 0.35, 0.60, 0.65], metric='mean')
+mt, my = mme_history()
+win.histories[mi].extend(my.tolist())
+win.times[mi].extend(mt.tolist())
+win.region.setRegion([0.0, float(mt[-1])])
+win.time_mme_cb.setChecked(True)
+pump_until(app, lambda: "III/V =" in win.mme_label.text(), timeout=5)
+res = win._mme_result
+check("MME label reports III/V", "III/V =" in win.mme_label.text(),
+      win.mme_label.text())
+check("MME ratio from the GUI is 1.8 within 2%",
+      res and abs(res['ratio_mean'] - 1.8) < 0.036 and res['n'] >= 4,
+      f"n={res.get('n')} ratio={res.get('ratio_mean')}")
+win._update_plots(force=True)
+check("MME markers drawn on the time plot", len(win._mme_items) > 0,
+      f"{len(win._mme_items)} items")
+
+mme_csv = os.path.join(_TMP, "mme.csv")
+win._export_mme(mme_csv)
+with open(mme_csv) as f:
+    lines = f.read().splitlines()
+mrows = list(csv.reader(l for l in lines if not l.startswith('#')))
+check("MME export has a header and one row per cycle",
+      mrows and mrows[0][:2] == ['cycle', 'A'] and len(mrows) - 1 == len(res['cycles']),
+      f"{len(mrows) - 1} rows")
+check("MME export records how A was found",
+      any(l.startswith("# A: detected") for l in lines))
+
+win.mme_open_spin.setValue(10.0)
+pump_until(app, lambda: win._mme_result.get('method') == 'recipe', timeout=3)
+check("changing the recipe open time recomputes while paused",
+      win._mme_result.get('method') == 'recipe'
+      and abs(win._mme_result['ratio_mean'] - 1.8) < 0.036,
+      str(win._mme_result.get('ratio_mean')))
+win.mme_open_spin.setValue(0.0)
+
+win.time_deriv_cb.setChecked(True)
+xd, yd = win.deriv_curves[mi].getData()
+check("dI/dt panel shown with a signed derivative",
+      win.plot_deriv.isVisible() and yd is not None
+      and yd.min() < -10 and yd.max() > 1, f"{yd.min():.1f}..{yd.max():.1f}")
+xv, yv = win.time_curves[mi].getData()
+check("time plot still shows the values, not the derivative",
+      yv is not None and yv.min() > 30, f"min {yv.min():.1f}")
+check("dI/dt panel shares the time axis",
+      win.plot_deriv.getViewBox().linkedView(0) is win.plot_time.getViewBox())
+check("MME markers on the dI/dt panel too",
+      any(p is win.plot_deriv for p, _ in win._mme_items))
+check("dI/dt panel label says derivative",
+      "d/dt" in win.plot_deriv.getAxis('left').labelText)
+win.time_deriv_cb.setChecked(False)
+check("hiding dI/dt removes its curves and markers",
+      not win.plot_deriv.isVisible() and not win.deriv_curves
+      and not any(p is win.plot_deriv for p, _ in win._mme_items))
+
+# The FFT pane can be hidden; the rest of the dashboard keeps working.
+win.show_fft_cb.setChecked(False)
+win._update_plots(force=True)
+check("unticking FFT hides the FFT pane, time plot stays",
+      win.fft_pane.isHidden() and not win.plot_time.isHidden()
+      and win.time_curves and win._mme_result)
+win.show_fft_cb.setChecked(True)
+check("ticking FFT shows it again", not win.fft_pane.isHidden())
+
+# Once the history deque is full its length stops changing; new samples
+# must still trigger a recompute.
+key_before = win._mme_key
+win.times[mi] = deque(list(win.times[mi])[1:] + [float(mt[-1]) + 1 / 30.0],
+                      maxlen=len(win.times[mi]))
+win.histories[mi] = deque(list(win.histories[mi])[1:] + [100.0],
+                          maxlen=len(win.histories[mi]))
+win._mme_last_time = 0.0
+win._update_plots(force=True)
+check("MME recomputes on new samples even when the count is unchanged",
+      win._mme_key != key_before)
+win.time_logy_cb.setChecked(True)
+check("Log Y re-places the MME labels at once",
+      all(not isinstance(it, main.pg.TextItem) or it.pos().y() < 3
+          for _p, it in win._mme_items))
+win.time_logy_cb.setChecked(False)
+
+win.region.setRegion([5.0, 9.0])                 # inside one open phase
+pump(app, 0.6)
+check("a selection with no whole cycle says so",
+      "no complete cycle" in win.mme_label.text()
+      or "select at least" in win.mme_label.text(), win.mme_label.text())
+check("and draws no markers", len(win._mme_items) == 0)
+
+win.region.setRegion([0.0, float(mt[-1])])
+pump(app, 0.6)
+win._delete_roi(mi)
+check("deleting the ROI removes the MME markers", len(win._mme_items) == 0)
+win.time_mme_cb.setChecked(False)
+check("MME label hidden when off", not win.mme_label.isVisible())
 
 # --- crash-proofing --------------------------------------------------------
 

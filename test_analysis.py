@@ -367,6 +367,236 @@ check("same frame against the uint16 default is 0% saturated",
 check("empty frame is 0% saturated",
       va.saturated_fraction(np.zeros((0, 4), dtype=np.uint8)) == 0.0)
 
+
+# --- MME shutter-cycle transients ----------------------------------------------
+#
+# Synthetic traces with known A (open), F (close) and G (consumption end),
+# shaped like Fig. 3 of the Doolittle MME paper: a short rise to B, decay with
+# wetting-layer undulations and droplet sag, then a recovery with a sharp knee
+# into the dead-time plateau.
+
+def mme_trace(t_open=10.0, ratio=1.8, t_closed=10.0, n_cycles=6, fs=30.0,
+              noise=0.01, t_lead=3.0, seed=0, drift=0.0):
+    t_cons = (ratio - 1.0) * t_open
+    period = t_open + t_closed
+    t = np.arange(0.0, t_lead + n_cycles * period + 2.0, 1.0 / fs)
+    y = np.ones_like(t)
+    hi, lo, bump, rise, tau = 1.0, 0.35, 0.08, 0.15, 1.0
+    top = hi + bump
+    truth = []
+    for k in range(n_cycles):
+        a = t_lead + k * period
+        f, g = a + t_open, a + t_open + t_cons
+        truth.append((a, f, g))
+        m = (t >= a) & (t < f)
+        u = t[m] - a
+        dec = (lo + (top - lo) * np.exp(-(u - rise) / tau)
+               - 0.05 * (u - rise) / t_open
+               + 0.03 * np.sin(2 * np.pi * (u - rise) / 0.55) * np.exp(-(u - rise) / 1.5))
+        y[m] = np.where(u < rise, hi + bump * np.sin(0.5 * np.pi * u / rise), dec)
+        y_f = (lo + (top - lo) * np.exp(-(t_open - rise) / tau)
+               - 0.05 * (t_open - rise) / t_open)
+        m = (t >= f) & (t < g)
+        v = (t[m] - f) / t_cons
+        r = 0.8 * v + 0.2 * (1 - np.exp(-5 * v)) / (1 - np.exp(-5))
+        y[m] = y_f + (hi - y_f) * r
+    y = y * (1.0 + drift * t / t[-1])
+    y = y + np.random.default_rng(seed).normal(0, noise * (hi - lo), y.size)
+    return t, y, truth
+
+
+# Smoothed derivative of a sine is the cosine, with no phase lag.
+ts = np.arange(0, 20, 1 / 30.0)
+sd = va.smooth_derivative(ts, np.sin(2 * np.pi * 0.2 * ts), window_s=0.3)
+inner = slice(30, -30)
+check("smoothed dI/dt of sin is 2*pi*f*cos",
+      sd is not None and np.allclose(sd[2][inner],
+                                     2 * np.pi * 0.2 * np.cos(2 * np.pi * 0.2 * sd[0][inner]),
+                                     atol=0.01))
+check("effective smoothing window reported (odd samples)",
+      sd is not None and close(sd[4], 9 / 30.0, 1e-9), f"{sd[4] if sd else None}")
+
+th = np.linspace(0, 10, 501)
+yh = np.where(th < 4.0, 1.0 + 0.5 * (th - 4.0), 1.0) + \
+    np.random.default_rng(1).normal(0, 0.01, th.size)
+hf = va.hinge_fit(th, yh)
+check("hinge fit finds a knee at 4.00 s",
+      hf is not None and abs(hf['t'] - 4.0) < 0.05 and hf['t_err'] < 0.05,
+      f"{hf['t']:.3f} ± {hf['t_err']:.3f}" if hf else "None")
+check("hinge fit slopes", hf is not None and close(hf['slope_left'], 0.5, 0.05)
+      and abs(hf['slope_right']) < 0.02)
+
+
+def mme_check(name, kw, open_s=None, smooth=0.3, tol=0.02, min_n=5):
+    t, y, truth = mme_trace(**kw)
+    r = va.mme_cycles(t, y, smooth_s=smooth, open_s=open_s)
+    want = kw.get('ratio', 1.8)
+    got = r.get('ratio_mean', float('nan')) if r else float('nan')
+    check(f"MME {name}: III/V within {tol * 100:.0f}% of {want}",
+          bool(r) and r['n'] >= min_n and abs(got - want) <= tol * want,
+          f"n={r.get('n') if r else 0} ratio={got:.4f}")
+    return r, truth
+
+
+r, truth = mme_check("ratio 1.8, A detected", {})
+c = r['cycles'][0]
+a0, f0_, g0 = min(truth, key=lambda x: abs(x[1] - c['F']))
+check("MME points within 0.1 s of truth",
+      abs(c['A'] - a0) < 0.1 and abs(c['F'] - f0_) < 0.1 and abs(c['G'] - g0) < 0.1,
+      f"dA={c['A'] - a0:+.3f} dF={c['F'] - f0_:+.3f} dG={c['G'] - g0:+.3f}")
+check("MME B follows A", c['B'] > c['A'] and c['B'] - c['A'] < 0.4)
+check("MME dead time ~2 s", abs(r['t_dead_mean'] - 2.0) < 0.15, f"{r['t_dead_mean']:.3f}")
+check("MME ratio carries a fit uncertainty",
+      np.isfinite(c['ratio_err']) and 0 < c['ratio_err'] < 0.05)
+mme_check("ratio 1.8, recipe open time", {}, open_s=10.0, tol=0.01, min_n=6)
+mme_check("ratio 1.3", {'ratio': 1.3})
+mme_check("0.8 s open (Table 1)", {'ratio': 2.0, 't_open': 0.8, 't_closed': 2.8},
+          smooth=0.1, tol=0.03)
+mme_check("noise 3%", {'noise': 0.03}, tol=0.02, min_n=4)
+
+
+def paper_trace(t_open=10.0, ratio=1.8, t_closed=10.0, n_cycles=6, fs=30.0,
+                noise=0.005, t_lead=3.0, seed=0, w=0.35):
+    """Transient shaped like Fig. 3 of the Doolittle MME paper (ACS AMI 2020).
+
+    Open: a ~0.1 s spike A->B, a fast drop with a shoulder (C), a step (D->E)
+    and a slow sag to F.  Closed: a slow, droplet-limited rise, then a steep
+    sigmoidal bilayer rise ending in a smooth shoulder at G, then a plateau
+    that keeps creeping up through the dead time.  Truth G is the knee where
+    the tangent at the steepest point meets the top of the sigmoid.
+    """
+    t_cons = (ratio - 1.0) * t_open
+    period = t_open + t_closed
+    t = np.arange(0.0, t_lead + n_cycles * period + 4.0, 1.0 / fs)
+    y = np.zeros_like(t)
+    sig = lambda x: 1.0 / (1.0 + np.exp(-x))
+
+    def opened(u):
+        return (0.08 + 0.23 * np.exp(-u / 0.12) * (1 - np.exp(-u / 0.03))
+                + 0.48 * (1 - sig((u - 0.7) / 0.08)) + 0.07 * (1 - sig((u - 1.5) / 0.05))
+                + 0.13 * (1 - u / t_open) - 0.08 * u / t_open)
+
+    def closed(v):
+        vv = np.clip(v / t_cons, 0, 1)
+        return (0.03 * vv + 0.12 * vv ** 3 + 0.55 * sig((v - t_cons + 2 * w) / w)
+                + 0.08 * (1 - np.exp(-np.clip(v - t_cons, 0, None) / 1.5)))
+
+    truth = []
+    for k in range(n_cycles + 1):
+        a = t_lead + k * period
+        f = a + t_open
+        if k < n_cycles:
+            truth.append((a, f, f + t_cons))
+        m = (t >= a) & (t < f)
+        y[m] = opened(t[m] - a)
+        m = (t >= f) & (t < f + t_closed)
+        y[m] = closed(t[m] - f)
+    m = t < t_lead
+    y[m] = closed(t[m] - t_lead + t_closed)
+    y = y / y.max() + np.random.default_rng(seed).normal(0, noise, t.size)
+    return t, y, truth
+
+
+def paper_check(name, kw, open_s=None, tol=0.03, min_n=5, g_tol=0.25, f_tol=0.25):
+    t, y, truth = paper_trace(**kw)
+    r = va.mme_cycles(t, y, open_s=open_s)
+    want = kw.get('ratio', 1.8)
+    got = r.get('ratio_mean', float('nan')) if r else float('nan')
+    n = r.get('n', 0) if r else 0
+    check(f"MME Fig.3 shape, {name}: III/V within {tol * 100:.0f}% of {want}",
+          n >= min_n and abs(got - want) <= tol * want, f"n={n} ratio={got:.4f}")
+    good = [c for c in (r.get('cycles', []) if r else []) if np.isfinite(c['ratio'])]
+    dF = [c['F'] - min(truth, key=lambda x: abs(x[1] - c['F']))[1] for c in good]
+    dG = [c['G'] - min(truth, key=lambda x: abs(x[1] - c['F']))[2] for c in good]
+    # Each point within the tolerance, or within 3 sigma of its own error:
+    # a point the fit could not pin down must at least say so.
+    okF = all(abs(e) < max(f_tol, 3 * c['F_err']) for e, c in zip(dF, good))
+    okG = all(abs(e) < max(g_tol, 3 * c['G_err']) for e, c in zip(dG, good))
+    check(f"MME Fig.3 shape, {name}: F within {f_tol} s, G within {g_tol} s (or 3 sigma)",
+          bool(good) and okF and okG,
+          f"dF {min(dF, default=0):+.2f}..{max(dF, default=0):+.2f} "
+          f"dG {min(dG, default=0):+.2f}..{max(dG, default=0):+.2f}")
+
+
+# The shape of Fig. 3: F is a gentle kink between a slow sag and a slow
+# start of the recovery, G a smooth shoulder before a creeping plateau.
+paper_check("A detected", {})
+paper_check("recipe open time", {}, open_s=10.0, tol=0.015, min_n=6, f_tol=0.05)
+paper_check("noise 1.5%", {'noise': 0.015}, min_n=5)
+paper_check("noise 3%, recipe", {'noise': 0.03}, open_s=10.0, tol=0.02, min_n=4, f_tol=0.1)
+paper_check("broad shoulder", {'w': 0.6}, tol=0.03, min_n=5)
+paper_check("5 s open", {'t_open': 5.0, 't_closed': 6.0}, tol=0.05, min_n=5)
+paper_check("III/V 1.5, recipe", {'ratio': 1.5}, open_s=10.0, tol=0.04, min_n=6, g_tol=0.45)
+paper_check("10 fps, recipe", {'fs': 10.0}, open_s=10.0, tol=0.015, min_n=6, f_tol=0.1)
+
+# A wrong recipe open time must be refuted by the trace as a whole, even when
+# each cycle's F alone is too uncertain to refute it.
+for kw, op in (({'noise': 0.03}, 9.0), ({'noise': 0.03}, 11.0), ({}, 10.4), ({}, 9.6)):
+    t, y, _ = paper_trace(**kw)
+    r = va.mme_cycles(t, y, open_s=op)
+    check(f"MME Fig.3 shape, wrong recipe {op} s ({kw or 'low noise'}) is rejected",
+          r and r['n'] == 0 and all('recipe open time does not match' in c['note']
+                                    for c in r['cycles']),
+          f"n={r.get('n')} ratio={r.get('ratio_mean')}")
+t, y, _ = paper_trace(noise=0.03)
+r = va.mme_cycles(t, y, open_s=10.0)
+check("MME correct recipe is confirmed by the trace (offset < 0.25 s)",
+      abs(r['recipe_offset_s']) < 0.25, f"{r['recipe_offset_s']:+.3f} s")
+mme_check("baseline drift 20%", {'drift': 0.2}, tol=0.02)
+
+# Flat-bottomed trough, no B bump, linear recovery: the minimum of the trace
+# is anywhere on the floor, so F must come from the recovery onset.
+tf = np.arange(0.0, 105.0, 1 / 30.0)
+yf = np.full_like(tf, 100.0)
+for k in range(5):
+    a = 3.0 + 20.0 * k
+    m = (tf >= a) & (tf < a + 10.0)
+    yf[m] = 40.0 + 60.0 * np.exp(-(tf[m] - a))
+    m = (tf >= a + 10.0) & (tf < a + 18.0)
+    yf[m] = 40.0 + 60.0 * (tf[m] - a - 10.0) / 8.0
+yf += np.random.default_rng(2).normal(0, 0.5, tf.size)
+rf = va.mme_cycles(tf, yf, smooth_s=0.3)
+check("MME flat trough, no bump: III/V within 1% of 1.8",
+      rf and rf['n'] >= 4 and abs(rf['ratio_mean'] - 1.8) < 0.018,
+      f"n={rf.get('n')} ratio={rf.get('ratio_mean'):.4f}")
+check("MME flat trough: F within 0.1 s of shutter close",
+      rf and all(abs((c['F'] - 3.0) % 20.0 - 10.0) < 0.1 for c in rf['cycles']),
+      str([round(c['F'], 3) for c in rf.get('cycles', [])]))
+
+# Smoothing only finds the cycles; it must not move the answer.
+t, y, _ = mme_trace()
+rs = [va.mme_cycles(t, y, smooth_s=sm)['ratio_mean'] for sm in (0.1, 0.3, 0.6, 1.0)]
+check("MME ratio stable across smoothing 0.1-1.0 s",
+      np.all(np.isfinite(rs)) and np.ptp(rs) < 0.01, str(np.round(rs, 4)))
+
+# Things that must give NaN / nothing, never a confident number.
+t, y, _ = mme_trace(ratio=1.999)              # no dead time between cycles
+r = va.mme_cycles(t, y, smooth_s=0.3)
+check("MME without dead time leaves inner cycles unresolved",
+      r and r['n_rejected'] >= 4 and r['n'] <= 1, f"n={r.get('n')} rej={r.get('n_rejected')}")
+t, y, _ = mme_trace(ratio=2.0, t_open=0.4, t_closed=2.4)
+r = va.mme_cycles(t, y, smooth_s=0.1)
+check("MME 0.4 s open at 30 fps is not passed off as a measurement",
+      not r or r['n'] == 0, f"n={r.get('n') if r else 0}")
+t, y, truth = mme_trace()
+m = (t > truth[1][0] + 5.0) & (t < truth[2][2] - 3.0)    # mid-open to mid-recovery
+r = va.mme_cycles(t[m], y[m], smooth_s=0.3)
+check("MME selection cut mid-cycle yields no complete cycle",
+      not r or r['n'] == 0, f"n={r.get('n') if r else 0}")
+t, y, _ = mme_trace()
+r = va.mme_cycles(t, y + 1e6, smooth_s=0.3)
+check("MME unaffected by a large constant offset (1e6)",
+      r and r['n'] >= 5 and abs(r['ratio_mean'] - 1.8) < 0.036,
+      f"n={r.get('n') if r else 0} ratio={r.get('ratio_mean') if r else None}")
+for bad in (0.05, 15.0):
+    r = va.mme_cycles(t, y, smooth_s=0.3, open_s=bad)
+    check(f"MME flags a recipe open time of {bad} s that the trace contradicts",
+          not r or r['n'] == 0, f"n={r.get('n') if r else 0}")
+check("MME on a flat trace returns nothing",
+      va.mme_cycles(np.arange(300) / 30.0, np.ones(300)) == {})
+check("MME on too-short input returns nothing",
+      va.mme_cycles([0, 1, 2], [1, 2, 3]) == {})
+
 # ---------------------------------------------------------------------------
 
 

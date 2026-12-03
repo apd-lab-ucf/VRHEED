@@ -10,6 +10,7 @@ Contents
 Electron optics      wavelength_A, ewald_radius
 Time series          resample_uniform, decimate_uniform, compute_spectrum,
                      compute_growth_rate, oscillation_stats, damped_sine_fit
+MME shutter cycles   smooth_derivative, hinge_fit, mme_cycles
 Profiles / spots     profile_metrics, gaussian_fit, find_streaks, roi_metrics
 Lattice metrology    spacing_to_lattice, calibration_constant,
                      lattice_from_calibration, strain_percent
@@ -19,7 +20,7 @@ Kinematic simulation reciprocal_basis, simulate_pattern
 import numpy as np
 
 try:
-    from scipy.signal import detrend, windows, find_peaks
+    from scipy.signal import detrend, windows, find_peaks, savgol_filter
     from scipy.optimize import curve_fit
     _HAVE_SCIPY = True
 except Exception:                                     # pragma: no cover
@@ -330,6 +331,748 @@ def damped_sine_fit(times, values, f0=None, fmin=0.01, fmax=2.0):
     r2 = 1.0 - float(np.sum(resid ** 2)) / ss_tot if ss_tot > 0 else 0.0
     return {'rate_hz': f, 'rate_err_hz': err, 'amplitude': amp,
             'tau_s': tau, 'n_periods': f * duration, 'r2': r2}
+
+
+# ---------------------------------------------------------------------------
+# Metal-modulated epitaxy (MME) shutter-cycle transients
+# ---------------------------------------------------------------------------
+#
+# In MME the metal shutter is cycled while the nitrogen plasma stays on.  The
+# specular intensity in each cycle follows a fixed pattern (Doolittle group,
+# ACS Appl. Mater. Interfaces 2020, 12, 37693, Fig. 3):
+#
+#   A  shutter opens; intensity rises briefly to B as Ga displaces the N adlayer
+#   B->F  decay as the wetting bilayer and then droplets form
+#   F  shutter closes; the trough ends and the intensity starts to recover
+#   F->G  excess Ga is consumed by the nitrogen ("consumption time")
+#   G  all excess Ga consumed; the intensity reaches its plateau
+#   G->A' dead time, no growth
+#
+# Growth time is A->G, and III/V = (G - A) / (F - A).  If no Ga desorbs, that
+# is the Ga / active-N flux ratio while the shutter is open (Ga mass balance:
+# J_Ga t_open = J_N t_growth).
+#
+# Every time below comes from a continuous two-segment ("hinge") least-squares
+# fit to the RAW resampled trace, over a window chosen from the smoothed one.
+# Smoothing is used only to find the windows, never to time the points, so a
+# longer smoothing window costs no timing bias.  A point that cannot be timed
+# against a real plateau or trough is reported as NaN, never guessed.
+
+def smooth_derivative(times, values, window_s=0.3, polyorder=2):
+    """Savitzky-Golay smoothed trace and its time derivative.
+
+    The filter is centred, so it adds no phase lag.  The window is the odd
+    sample count nearest ``window_s`` and never shorter than polyorder + 2,
+    so at low frame rates the effective window can be longer than asked;
+    it is returned so the caller can say so.
+
+    Returns ``(t_uniform, smooth, dI_dt, fs, window_s_effective)`` or None.
+    """
+    if not _HAVE_SCIPY:
+        return None
+    r = resample_uniform(times, values)
+    if r is None:
+        return None
+    tu, vu, fs = r
+    w = max(int(round(float(window_s) * fs)), polyorder + 2)
+    if w % 2 == 0:
+        w += 1
+    if w > vu.size:
+        return None
+    s = savgol_filter(vu, w, polyorder)
+    d = savgol_filter(vu, w, polyorder, deriv=1, delta=1.0 / fs)
+    return tu, s, d, fs, w / fs
+
+
+def hinge_fit(t, y, min_pts=3):
+    """Continuous two-segment straight-line fit with a free breakpoint.
+
+    Every sample is tried as the breakpoint, using prefix sums so the whole
+    search is O(n); the best one is refined to sub-sample precision with a
+    parabola through the residual sum of squares, whose curvature also gives
+    the 1-sigma uncertainty of the breakpoint.
+
+    Returns a dict ``{'t', 't_err', 'slope_left', 'slope_right', 'level'}``
+    (``level`` is the fitted value at the breakpoint) or None.
+    """
+    t = np.asarray(t, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    n = t.size
+    if n < 2 * min_pts + 1 or n != y.size:
+        return None
+    t0 = float(t[0])
+    tt = t - t0
+    # Centre y: the SSE below is sum(y^2) - beta.rhs, which cancels
+    # catastrophically on a large constant offset.
+    y_mean = float(np.mean(y))
+    y = y - y_mean
+    z = np.zeros(1)
+    c1 = np.concatenate([z, np.cumsum(tt)])
+    c2 = np.concatenate([z, np.cumsum(tt * tt)])
+    cy = np.concatenate([z, np.cumsum(y)])
+    cty = np.concatenate([z, np.cumsum(tt * y)])
+    k = np.arange(min_pts, n - min_pts + 1)        # left = [0, k), right = [k, n)
+    tb = tt[k]
+    nl = k.astype(np.float64)
+    nr = n - nl
+    sl_t, sl_t2, sl_y, sl_ty = c1[k], c2[k], cy[k], cty[k]
+    sr_t, sr_t2 = c1[n] - sl_t, c2[n] - sl_t2
+    sr_y, sr_ty = cy[n] - sl_y, cty[n] - sl_ty
+    lu = sl_t - nl * tb
+    lu2 = sl_t2 - 2 * tb * sl_t + nl * tb ** 2
+    luy = sl_ty - tb * sl_y
+    ru = sr_t - nr * tb
+    ru2 = sr_t2 - 2 * tb * sr_t + nr * tb ** 2
+    ruy = sr_ty - tb * sr_y
+    # Model y = a + b*min(t-tb, 0) + c*max(t-tb, 0); normal equations per tb.
+    m = np.zeros((k.size, 3, 3))
+    m[:, 0, 0] = n
+    m[:, 0, 1] = m[:, 1, 0] = lu
+    m[:, 0, 2] = m[:, 2, 0] = ru
+    m[:, 1, 1] = lu2
+    m[:, 2, 2] = ru2
+    rhs = np.stack([np.full(k.size, cy[n]), luy, ruy], axis=1)
+    det = np.linalg.det(m)
+    ok = np.abs(det) > 1e-12 * max(float(np.max(np.abs(det))), 1e-300)
+    if not np.any(ok):
+        return None
+    beta = np.zeros_like(rhs)
+    beta[ok] = np.linalg.solve(m[ok], rhs[ok][..., None])[..., 0]
+    sse = np.where(ok, float(np.sum(y * y)) - np.sum(beta * rhs, axis=1), np.inf)
+    j = int(np.argmin(sse))
+    tbest = float(tb[j])
+    err = float('nan')
+    if 0 < j < sse.size - 1 and np.all(np.isfinite(sse[j - 1:j + 2])):
+        h = float(tb[j + 1] - tb[j])
+        den = float(sse[j - 1] - 2.0 * sse[j] + sse[j + 1])
+        if den > 0 and h > 0:
+            tbest += float(np.clip(0.5 * (sse[j - 1] - sse[j + 1]) / den,
+                                   -0.5, 0.5)) * h
+            sigma2 = max(float(sse[j]), 0.0) / max(n - 4, 1)
+            curv = den / (h * h)                  # d2(SSE)/dt2
+            err = float(np.sqrt(2.0 * sigma2 / curv)) if curv > 0 else err
+    if not err > 0:
+        err = float('nan')                # a zero error is not a measurement
+    return {'t': tbest + t0, 't_err': err,
+            'slope_left': float(beta[j, 1]), 'slope_right': float(beta[j, 2]),
+            'level': float(beta[j, 0]) + y_mean}
+
+
+def kink_fit(t, y, min_pts=3, quad_right=True):
+    """Continuous fit of two parabolas joined at a free breakpoint.
+
+    Like hinge_fit, but each side may curve, so the breakpoint is set only
+    by the jump in SLOPE, not pulled toward whichever side bends more.  Used
+    for F, where a slow decay meets a slow, accelerating recovery.
+
+    quad_right=False keeps the right side straight (4 parameters), for a
+    short, steep recovery that a parabola could bend through the kink.
+
+    Returns the same dict as hinge_fit (slopes are the one-sided slopes at
+    the breakpoint) plus ``rms`` and ``sse``, or None.
+    """
+    t = np.asarray(t, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    n = t.size
+    if n < 2 * min_pts + 1 or n != y.size:
+        return None
+    tt = t - float(t[0])
+    y_mean = float(np.mean(y))
+    yc = y - y_mean
+    scale = float(tt[-1]) or 1.0
+    ks = np.arange(min_pts, n - min_pts + 1)
+    npar = 5 if quad_right else 4
+    # Prefix sums of x^q and x^q y (x = time scaled to [0, 1]): for a
+    # breakpoint at sample k, the left/right sums of (x - xk)^p follow by the
+    # binomial theorem, so every candidate costs O(1) and the fit O(n).
+    x = tt / scale
+    z = np.zeros(1)
+    P = [np.concatenate([z, np.cumsum(x ** q)]) for q in range(5)]
+    Q = [np.concatenate([z, np.cumsum(x ** q * yc)]) for q in range(3)]
+    xb = x[ks]
+    binom = ((1,), (1, 1), (1, 2, 1), (1, 3, 3, 1), (1, 4, 6, 4, 1))
+
+    def moments(S, lo, hi, pmax):
+        """sum over [lo, hi) of (x - xb)^p * (weight in S), p = 0..pmax."""
+        out = []
+        for pw in range(pmax + 1):
+            acc = np.zeros(ks.size)
+            for q in range(pw + 1):
+                acc += binom[pw][q] * (-xb) ** (pw - q) * (S[q][hi] - S[q][lo])
+            out.append(acc)
+        return out
+
+    L = moments(P, 0, ks, 4)                 # left: samples < k
+    R = moments(P, ks, n, 4)                 # right: samples >= k
+    Ly = moments(Q, 0, ks, 2)
+    Ry = moments(Q, ks, n, 2)
+    m = np.zeros((ks.size, 5, 5))
+    m[:, 0, 0] = n
+    m[:, 0, 1] = m[:, 1, 0] = L[1]
+    m[:, 0, 2] = m[:, 2, 0] = L[2]
+    m[:, 1, 1] = L[2]
+    m[:, 1, 2] = m[:, 2, 1] = L[3]
+    m[:, 2, 2] = L[4]
+    m[:, 0, 3] = m[:, 3, 0] = R[1]
+    m[:, 3, 3] = R[2]
+    m[:, 0, 4] = m[:, 4, 0] = R[2]
+    m[:, 3, 4] = m[:, 4, 3] = R[3]
+    m[:, 4, 4] = R[4]
+    rhs = np.stack([np.full(ks.size, Q[0][n]), Ly[1], Ly[2], Ry[1], Ry[2]], axis=1)
+    m, rhs = m[:, :npar, :npar], rhs[:, :npar]
+    det = np.linalg.det(m)
+    ok = np.abs(det) > 1e-14 * max(float(np.max(np.abs(det))), 1e-300)
+    sse = np.full(ks.size, np.inf)
+    beta = np.zeros((ks.size, 5))
+    if np.any(ok):
+        b = np.linalg.solve(m[ok], rhs[ok][..., None])[..., 0]
+        beta[ok, :npar] = b
+        sse[ok] = np.maximum(float(np.sum(yc * yc)) - np.sum(b * rhs[ok], axis=1), 0.0)
+    if not np.any(np.isfinite(sse)):
+        return None
+    j = int(np.argmin(sse))
+    tbest = float(tt[ks[j]])
+    err = float('nan')
+    if 0 < j < sse.size - 1 and np.all(np.isfinite(sse[j - 1:j + 2])):
+        h = float(tt[ks[j + 1]] - tt[ks[j]])
+        den = float(sse[j - 1] - 2.0 * sse[j] + sse[j + 1])
+        if den > 0 and h > 0:
+            tbest += float(np.clip(0.5 * (sse[j - 1] - sse[j + 1]) / den,
+                                   -0.5, 0.5)) * h
+            sigma2 = max(float(sse[j]), 0.0) / max(n - npar - 1, 1)
+            err = float(np.sqrt(2.0 * sigma2 / (den / (h * h))))
+            # A weak kink in noise can have a second, distant SSE minimum
+            # that the local curvature knows nothing about.  Widen the error
+            # to every breakpoint within one sigma^2 of the best one.
+            near = np.isfinite(sse) & (sse <= sse[j] + sigma2)
+            if np.any(near):
+                err = max(err, float(np.max(np.abs(tt[ks[near]] - tbest))))
+    if not err > 0:
+        err = float('nan')
+    return {'t': tbest + float(t[0]), 't_err': err,
+            'slope_left': float(beta[j, 1]) / scale,
+            'slope_right': float(beta[j, 3]) / scale,
+            'level': float(beta[j, 0]) + y_mean,
+            'rms': float(np.sqrt(max(float(sse[j]), 0.0) / max(n - npar, 1))),
+            'sse': float(sse[j]), 'npar': npar + 1}
+
+
+def _kink_best(t, y):
+    """kink_fit with a straight or a parabolic right side, chosen by BIC.
+
+    Only fits whose slope jumps UP at the breakpoint count when there is
+    one: over a short right side a parabola can bend through the kink and
+    fit better with a nonsense breakpoint on the floor.
+    """
+    fits = [h for h in (kink_fit(t, y, quad_right=True),
+                        kink_fit(t, y, quad_right=False)) if h is not None]
+    up = [h for h in fits if h['slope_right'] > h['slope_left']]
+    fits = up or fits
+    if not fits:
+        return None
+    n = len(t)
+    return min(fits, key=lambda h: n * np.log(max(h['sse'], 1e-300) / n)
+               + h['npar'] * np.log(n))
+
+
+def _first_index(mask, start, stop, step=1):
+    """First index i in range(start, stop, step) with mask[i], else None."""
+    for i in range(start, stop, step):
+        if mask[i]:
+            return i
+    return None
+
+
+F_FRAC = 0.07       # trough-window level, fraction of the swing above I_F
+MAX_REL_ERR = 0.05  # a cycle whose III/V is less certain than this is rejected
+G_START = 0.50      # G window starts where the recovery is this far below the plateau
+KNEE_RATIO = 0.35   # G: post-knee slope must be below this x pre-knee slope
+
+
+def mme_cycles(times, values, smooth_s=0.3, open_s=None, flat_frac=0.10,
+               window_frac=0.30):
+    """Locate A, B, F, G in every complete MME shutter cycle of a trace.
+
+    Parameters
+    ----------
+    smooth_s     Savitzky-Golay window used to find the cycles and plateaus.
+                 It does not set the timing precision (see module notes).
+    open_s       Shutter open time from the recipe.  When given, only the
+                 sharper shutter edge (A or F) comes from the data and the
+                 other is that edge +/- open_s; a detected other edge that
+                 disagrees flags the cycle.  None/0 detects both.
+    flat_frac    A sample is "flat" (plateau) when |dI/dt| is below this
+                 fraction of the cycle's steepest descent.
+    window_frac  Fraction of the plateau-to-trough swing that bounds each
+                 hinge-fit window around a point.
+
+    Returns a dict, or {} when the trace is too short or has no cycle:
+
+    ``cycles``  list of dicts with A, B, F, G (s), A_err, F_err, G_err (1-sigma
+                from the fits), P (plateau level), I_F (trough level),
+                t_open, t_cons, t_growth, t_dead (to the next A, NaN for the
+                last), ratio, ratio_err, and ``note`` ('' when fully resolved;
+                otherwise why a value is NaN).
+    ``n``, ``n_rejected``, ``ratio_mean``, ``ratio_std``, ``t_open_mean``,
+    ``t_cons_mean``, ``t_dead_mean``, ``smooth_s`` (effective), ``open_s``,
+    ``method`` ('recipe' or 'detected').
+    """
+    if not _HAVE_SCIPY:
+        return {}
+    r = resample_uniform(times, values)
+    sd = smooth_derivative(times, values, smooth_s)
+    if r is None or sd is None:
+        return {}
+    tu, vu, fs = r
+    _, s, d, _, w_eff = sd
+    n = s.size
+    w = max(int(round(w_eff * fs)), 3)
+    lo5, hi95 = np.percentile(s, [5, 95])
+    span = float(hi95 - lo5)
+    if span <= 0:
+        return {}
+    open_s = float(open_s) if open_s else None
+    min_plateau = max(5, w)
+
+    # Troughs: the prominence is relative to the 5-95 % span, so one glitch
+    # cannot set the scale, and the small wetting-layer undulations inside a
+    # decay are far below it.
+    troughs, _ = find_peaks(-s, prominence=0.25 * span, distance=max(1, 2 * w))
+    if troughs.size == 0:
+        return {}
+    K = troughs.size
+
+    # Steepest descent of each cycle (between the previous trough and this
+    # one) scales the flatness test.  The recovery is located by LEVEL -- the
+    # first point after the trough back above the midpoint -- not by the
+    # steepest positive slope, because the short A->B rise of the next
+    # opening is usually much steeper than the whole consumption recovery.
+    steep = np.empty(K)
+    rise_i = np.empty(K, dtype=int)
+    for k in range(K):
+        lo = troughs[k - 1] if k else 0
+        seg = d[lo:troughs[k]]
+        steep[k] = abs(float(seg.min())) if seg.size and seg.min() < 0 else np.nan
+        hi = troughs[k + 1] if k + 1 < K else n
+        mid = 0.5 * (float(s[troughs[k]:hi].max()) + float(s[troughs[k]]))
+        j = _first_index(s >= mid, troughs[k], hi)
+        rise_i[k] = j if j is not None else hi - 1
+
+    resid = vu - s
+    noise = 1.4826 * float(np.median(np.abs(resid - np.median(resid))))
+    noise_s = noise / np.sqrt(w)          # residual noise of the smoothed trace
+    s_light = savgol_filter(vu, 5, 2) if n >= 5 else vu
+    noise_light = noise / np.sqrt(2.0)
+    # White-noise gain of the Savitzky-Golay first derivative (polyorder 2
+    # and 1 share it): sigma / (dt * sqrt(sum i^2)), sum i^2 = w(w^2-1)/12.
+    noise_d = noise * fs / np.sqrt(w * (w * w - 1) / 12.0)
+
+    def plateau(lo, hi, dscale):
+        """Median level and flat indices of the upper part of s[lo:hi]."""
+        if hi - lo < min_plateau or not np.isfinite(dscale):
+            return None, None
+        seg = s[lo:hi]
+        bottom = float(seg.min())
+        mid = 0.5 * (float(seg.max()) + bottom)
+        flat = (np.abs(d[lo:hi]) < max(flat_frac * dscale, 3.0 * noise_d)) \
+            & (seg > mid)
+        if np.count_nonzero(flat) < min_plateau:
+            return None, None
+        # A slow consumption recovery can be as shallow as the flatness
+        # limit, and a long one outnumbers the dead-time samples, so the
+        # plateau is the most POPULATED flat level (a histogram mode), not
+        # the median of everything flat.  Then refine with the median of the
+        # samples near that level.
+        vals = seg[flat]
+        bw = max(2.0 * noise_s, 0.02 * (float(vals.max()) - bottom), 1e-12)
+        nb = int(min(max((float(vals.max()) - float(vals.min())) / bw, 1), 2000)) + 1
+        hist, edges = np.histogram(vals, bins=nb)
+        jb = int(np.argmax(hist))
+        level = 0.5 * float(edges[jb] + edges[jb + 1])
+        for _ in range(2):
+            tol = max(3.0 * noise_s, 0.08 * (level - bottom))
+            on = flat & (np.abs(seg - level) <= tol)
+            if np.count_nonzero(on) < min_plateau:
+                return None, None
+            level = float(np.median(seg[on]))
+        return level, np.where(on)[0] + lo
+
+    # Plateau before each cycle's opening: between the previous recovery's
+    # steepest point and this trough.
+    pre = []
+    for k in range(K):
+        lo = rise_i[k - 1] if k else 0
+        pre.append(plateau(lo, troughs[k], steep[k]))
+    # Plateau after the last recovery (before end of data).
+    last_post = plateau(rise_i[K - 1], n, steep[K - 1])
+
+    def opening(f, p_k, flat_k, i_f):
+        """A (and B) of the opening before trough f: ((A, A_err, B), None)
+        or (None, reason)."""
+        if p_k is None:
+            return None, 'no plateau before opening'
+        tol_p = max(3.0 * noise_s, 0.08 * (p_k - i_f))
+        before = flat_k[flat_k < f]
+        if before.size == 0:
+            return None, 'no plateau before opening'
+        pl_last = int(before[-1])
+        # Departure: the first point after the plateau that falls well
+        # below it.  Searching forward from the plateau, not back from the
+        # steepest slope, keeps a wetting-layer step from posing as A.
+        drop = _first_index(s < p_k - window_frac * (p_k - i_f), pl_last, f + 1)
+        if drop is None:
+            return None, 'no departure from plateau'
+        # Start of this plateau: walk back to the end of the previous
+        # recovery, so the fit sees only plateau + opening and cannot
+        # latch onto the previous cycle's G knee instead.
+        start = pl_last
+        while start > 0 and s[start - 1] >= p_k - tol_p:
+            start -= 1
+        # The A->B rise lasts a fraction of a second, so look for it in a
+        # lightly smoothed copy; the main smoothing can flatten it away.
+        ib = start + int(np.argmax(s_light[start:drop + 1]))
+        bump = float(s_light[ib]) - p_k > max(3.0 * noise_light,
+                                              0.02 * (p_k - i_f))
+        end = ib if bump else drop
+        if min(ib, pl_last) - start < min_plateau:
+            return None, 'no plateau before opening'
+        # The walk back can reach into the tail of the previous recovery,
+        # whose knee (the previous G) then outweighs the opening.  If the
+        # fit lands on a rise INTO a flat stretch, that is what happened:
+        # start again just after it.
+        h = None
+        for _ in range(3):
+            # min_pts=2: the A->B rise can be only two or three frames.
+            cand = hinge_fit(tu[start:end + 1], vu[start:end + 1], min_pts=2)
+            if cand is None:
+                break
+            if abs(cand['slope_left']) <= 0.2 * abs(cand['slope_right']):
+                h = cand
+                break
+            nxt = int(np.searchsorted(tu, cand['t'])) + 1
+            if (cand['slope_left'] <= 0 or nxt <= start
+                    or min(ib, pl_last) - nxt < min_plateau):
+                break
+            start = nxt
+        if h is None:
+            return None, 'opening not resolved (A)'
+        A, A_err = h['t'], h['t_err']
+        if not np.isfinite(A_err) and bump and tu[ib] - A <= 2.5 / fs:
+            # The rise to B took one or two frames: the breakpoint sits
+            # at the end of its window and has no SSE curvature, but A is
+            # still pinned between two frames.
+            A_err = 1.0 / fs
+        B = float(tu[ib]) if bump else A
+        return (A, A_err, B), None
+
+    cycles, skipped = [], []
+    for k in range(K):
+        f = troughs[k]
+        p_k, flat_k = pre[k]
+        p_next, flat_next = pre[k + 1] if k + 1 < K else last_post
+        i_f = float(s[f])
+        note = []
+        A = A_err = B = F = F_err = G = G_err = np.nan
+
+        # ---- F: slope jump between the decay and the recovery ------------
+        p_ref = p_k if p_k is not None else p_next
+        if p_ref is None:
+            skipped.append((float(tu[f]), 'no plateau on either side'))
+            continue
+        # Window: from where the decay is still window_frac of the swing
+        # above the trough (or the end of its fast part, below) to where the
+        # recovery is only F_FRAC above it.  The recovery side stays low so
+        # the window ends before a steep bilayer rise; the parabolic sides of
+        # kink_fit absorb the slow curvature on both sides (E->F sag,
+        # droplet-limited start of the recovery).
+        a0 = _first_index(s > i_f + window_frac * (p_ref - i_f), f, -1, -1)
+        # The recovery's low crossing: walk back from where it is well clear
+        # of the noise (window_frac), so a noise blip on the floor cannot end
+        # the window before F.
+        a1_hi = _first_index(s > i_f + window_frac * (p_ref - i_f), f, n)
+        a1 = None
+        if a1_hi is not None:
+            jl = _first_index(s <= i_f + F_FRAC * (p_ref - i_f), a1_hi, f - 1, -1)
+            a1 = (jl + 1) if jl is not None else a1_hi
+        if a0 is not None and np.isfinite(steep[k]):
+            # ...but no further back than the slow part of the decay: a
+            # wetting-layer step (C->D, D->E) is a sharper kink than F.
+            # Walk back from the low-level crossing, not from the minimum: on
+            # a flat, noisy floor the minimum can sit seconds after F and a
+            # noise wiggle next to it would cut F out of the window.
+            lo_x = _first_index(s > i_f + F_FRAC * (p_ref - i_f), f, a0 - 1, -1)
+            fast = _first_index(d < -max(flat_frac * steep[k], 3.0 * noise_d),
+                                lo_x if lo_x is not None else f, a0 - 1, -1)
+            # A V-shaped trough (open time of a second or so) decays fast
+            # right up to F; then the decay itself is the left side.
+            if fast is not None and f - fast > 4 * w:
+                a0 = fast + 1
+        h = None
+        if a0 is not None and a1 is not None:
+            # Right edge: the low crossing, unless the recovery is steep from
+            # F on and reaches it within a few frames -- too short for the
+            # right side to pin a slope.  Then go up to 4 smoothing windows
+            # past the trough, but not past the window_frac crossing.
+            a1_used = max(a1, min(a1_hi, f + 4 * w))
+            if a1_used < n and a1_used - a0 >= 7:
+                h = _kink_best(tu[a0:a1_used + 1], vu[a0:a1_used + 1])
+            # A long left side of curved decay (an exponential tail) is more
+            # than a parabola can follow: it bottoms out before F and turns
+            # up, so the fit says the trace was RISING into F, and F comes
+            # out late.  Move the start halfway to F and refit while that is
+            # so.  (Shortening it further lets the parabola bend through the
+            # kink instead.)
+            for _ in range(3):
+                if h is None or h['slope_left'] <= 0:
+                    break
+                i_h = int(np.searchsorted(tu, h['t']))
+                lo2 = (a0 + i_h) // 2
+                if i_h - lo2 < 4 * w or a1_used - lo2 < 7:
+                    break
+                h2 = _kink_best(tu[lo2:a1_used + 1], vu[lo2:a1_used + 1])
+                if h2 is None or not h2['slope_right'] > h2['slope_left']:
+                    break
+                h, a0 = h2, lo2
+            # The slope must jump UP at F.  Just after F it can still be
+            # slightly negative: the recovery starts slowly (droplets first).
+            if h and h['slope_right'] > h['slope_left']:
+                F, F_err = h['t'], h['t_err']
+                # The fit's own error assumes the window is right.  In noise
+                # a gentle kink moves with the window, so refit on two
+                # narrower windows and add the largest shift to the error.
+                i_h = int(np.searchsorted(tu, F))
+                shift = 0.0
+                for lo_v, hi_v in ((a0, i_h + int(0.7 * (a1_used - i_h))),
+                                   (a0 + int(0.3 * (i_h - a0)), a1_used)):
+                    if hi_v - i_h < 3 or i_h - lo_v < 3:
+                        continue
+                    hv = _kink_best(tu[lo_v:hi_v + 1], vu[lo_v:hi_v + 1])
+                    if hv is not None and hv['slope_right'] > hv['slope_left']:
+                        shift = max(shift, abs(hv['t'] - F))
+                F_err = float(np.hypot(F_err, shift))
+
+        # ---- A, B: opening, from the plateau before this cycle -------------
+        op, why = opening(f, p_k, flat_k, i_f)
+        if open_s is None:
+            if not np.isfinite(F):
+                skipped.append((float(tu[f]), 'trough not resolved (F)'))
+                continue
+            if op is None:
+                skipped.append((float(tu[f]), why))
+                continue
+            A, A_err, B = op
+        else:
+            # Recipe open time: one shutter edge from the trace, the other
+            # from the recipe.  Use the sharper edge.  In Fig. 3 that is A
+            # (the B spike pins it to a frame) while F is a gentle kink; on a
+            # flat-topped trace without a spike it is usually F.
+            # When both edges are found, their spacing is checked against the
+            # recipe once for the whole run, after this loop (rchk).
+            a_ok = op is not None and np.isfinite(op[1])
+            f_ok = np.isfinite(F) and np.isfinite(F_err)
+            rchk = ((F - op[0] - open_s, float(np.hypot(F_err, op[1])))
+                    if a_ok and f_ok else None)
+            if a_ok and (not f_ok or op[1] < F_err):
+                A, A_err, B = op
+                if rchk is None:
+                    # F not found to compare with: at least A + open time
+                    # must land in this cycle's trough.
+                    i_c = int(np.searchsorted(tu, A + open_s))
+                    if i_c >= n or float(s[i_c]) - i_f > 0.3 * (p_ref - i_f):
+                        note.append('recipe open time does not match the trace')
+                        A_err = np.nan
+                F, F_err = A + open_s, A_err
+                A_err = 0.0 if np.isfinite(A_err) else A_err
+            elif f_ok:
+                A, A_err = F - open_s, 0.0
+                if A < tu[0]:
+                    skipped.append((float(tu[f]), 'opening before selection'))
+                    continue
+                ia = int(np.searchsorted(tu, A))
+                B = float(tu[ia + int(np.argmax(s[ia:f]))]) if f > ia else A
+                if rchk is None and p_k is not None:
+                    # No opening found to compare with: at least the surface
+                    # must still be on its plateau just before A.  A wrong
+                    # open time puts A in the trough or the previous cycle.
+                    ip = max(ia - w, 0)
+                    if abs(float(s[ip]) - p_k) > max(3.0 * noise_s,
+                                                     0.15 * (p_k - i_f)):
+                        note.append('recipe open time does not match the trace')
+                        A_err = np.nan
+            else:
+                skipped.append((float(tu[f]), 'trough not resolved (F)'))
+                continue
+
+        # ---- G: recovery meets the following plateau -----------------------
+        if p_next is None:
+            note.append('no plateau after recovery')
+        else:
+            # Start at half the recovery: above the slow start of a Fig. 3
+            # recovery and the fast start of a droplet-limited one, below the
+            # shoulder.
+            lev_g = p_next - G_START * (p_next - i_f)
+            g0 = _first_index(s >= lev_g, f, n)
+            later = flat_next[flat_next > (g0 if g0 is not None else n)]
+            if g0 is None or later.size < min_plateau:
+                note.append('recovery not finished')
+            else:
+                g1 = int(later[-1])
+                h = _last_knee(tu, vu, g0, g1)
+                if h and g1 - int(np.searchsorted(tu, h['t'])) >= min_plateau:
+                    G, G_err = h['t'], h['t_err']
+                else:
+                    note.append('no knee into a flat plateau')
+
+        t_open = F - A
+        if not (t_open > 0):
+            skipped.append((float(tu[f]), 'A not before F'))
+            continue
+        ratio = (G - A) / t_open if np.isfinite(G) and G > F else np.nan
+        ratio_err = np.nan
+        if np.isfinite(G) and not G > F:
+            note.append('G not after F')
+        if np.isfinite(ratio):
+            # ratio = (G - A) / (F - A); propagate the 1-sigma fit errors.
+            # With the recipe open time, A and F move together (one edge
+            # measured, F_err carries its error).
+            dg = 1.0 / t_open
+            if open_s is not None:
+                df, da = -1.0 / t_open, 0.0
+            else:
+                df = -(G - A) / t_open ** 2
+                da = (G - F) / t_open ** 2
+            errs = [(dg, G_err), (df, F_err), (da, A_err)]
+            if all(np.isfinite(e) for _, e in errs):
+                ratio_err = float(np.sqrt(sum((c * e) ** 2 for c, e in errs)))
+                if ratio_err > MAX_REL_ERR * ratio:
+                    # A weak kink in heavy noise: the fit found a point, but
+                    # one the data barely prefers.  Keep it out of the mean.
+                    note.append('timing too uncertain (III/V ± %.0f %%)'
+                                % (100.0 * ratio_err / ratio))
+                    ratio = ratio_err = np.nan
+            else:
+                # A breakpoint whose residual minimum is at the edge of its
+                # window, or has no curvature, is not a measurement.  Seen on
+                # open times only a few frames long.
+                note.append('point timing not resolved')
+                ratio = np.nan
+        cycles.append({'k': k, 'A': A, 'A_err': A_err, 'B': B, 'F': F, 'F_err': F_err,
+                       'G': G, 'G_err': G_err, 'P': p_ref, 'I_F': i_f,
+                       't_open': t_open,
+                       't_cons': G - F if np.isfinite(G) else np.nan,
+                       't_growth': G - A if np.isfinite(G) else np.nan,
+                       't_dead': np.nan, 'ratio': ratio, 'ratio_err': ratio_err,
+                       'note': '; '.join(note),
+                       '_rchk': rchk if open_s is not None else None})
+
+    recipe_offset = np.nan
+    if open_s is not None:
+        # Check the recipe against the trace once, over every cycle where
+        # both shutter edges were found: the same open time applies to all
+        # of them, and a single cycle's F can be too uncertain to refute
+        # anything.  Detected F runs ~0.1 s early on a Fig. 3 trace, so a
+        # mismatch is only an error beyond min(0.25 s, 4 % of the open
+        # time); a smaller one is carried into every III/V error.
+        ck = np.array([c['_rchk'] for c in cycles if c['_rchk'] is not None])
+        if not ck.size:
+            for c in cycles:
+                c['note'] = '; '.join(x for x in (
+                    c['note'], 'recipe not verified against the trace') if x)
+        if ck.size:
+            d, e = ck[:, 0], ck[:, 1]
+            recipe_offset = float(np.median(d))
+            se = float(np.median(e)) / np.sqrt(d.size)
+            if d.size >= 3:
+                se = max(se, 1.2533 * 1.4826
+                         * float(np.median(np.abs(d - recipe_offset)))
+                         / np.sqrt(d.size))
+            tol = max(3.0 * se, 2.0 / fs, min(0.25, 0.04 * open_s))
+            for c in cycles:
+                if abs(recipe_offset) > tol:
+                    c['note'] = '; '.join(x for x in (
+                        c['note'], 'recipe open time does not match the trace'
+                        ' (measured %.2f s)' % (open_s + recipe_offset)) if x)
+                    c['ratio'] = c['ratio_err'] = np.nan
+                elif np.isfinite(c['ratio']):
+                    c['ratio_err'] = float(np.hypot(
+                        c['ratio_err'], c['ratio'] * recipe_offset / open_s))
+                    if c['ratio_err'] > MAX_REL_ERR * c['ratio']:
+                        c['note'] = '; '.join(x for x in (
+                            c['note'], 'timing too uncertain (III/V ± %.0f %%)'
+                            % (100.0 * c['ratio_err'] / c['ratio'])) if x)
+                        c['ratio'] = c['ratio_err'] = np.nan
+    for c in cycles:
+        c.pop('_rchk', None)
+
+    if open_s is None:
+        # The shutter open time is the recipe's and the same every cycle, so
+        # a cycle whose detected open time stands out from the others has a
+        # misplaced A or F -- typically a gentle F kink lost in noise, whose
+        # fit error does not know it.  Keep it out of the mean.
+        ok = [c for c in cycles if np.isfinite(c['ratio'])]
+        if len(ok) >= 4:
+            to = np.array([c['t_open'] for c in ok])
+            med = float(np.median(to))
+            rsd = 1.4826 * float(np.median(np.abs(to - med)))
+            for c in ok:
+                own = float(np.hypot(c['F_err'], c['A_err']))
+                lim = max(4.0 * rsd, 3.0 * own, 2.0 / fs)
+                if abs(c['t_open'] - med) > lim:
+                    c['note'] = '; '.join(x for x in (
+                        c['note'], 'open time %.2f s, others %.2f s'
+                        % (c['t_open'], med)) if x)
+                    c['ratio'] = c['ratio_err'] = np.nan
+
+    for a, b in zip(cycles, cycles[1:]):
+        # Only between consecutive shutter cycles; a skipped one in between
+        # would make this a period, not a dead time.
+        if b['k'] == a['k'] + 1 and np.isfinite(a['G']) and b['A'] > a['G']:
+            a['t_dead'] = b['A'] - a['G']
+    if not cycles:
+        return {'cycles': [], 'skipped': skipped, 'n': 0,
+                'n_rejected': 0} if skipped else {}
+
+    def stat(key, fn):
+        v = np.array([c[key] for c in cycles], dtype=np.float64)
+        v = v[np.isfinite(v)]
+        return float(fn(v)) if v.size else float('nan')
+
+    good = [c for c in cycles if np.isfinite(c['ratio'])]
+    return {'cycles': cycles, 'skipped': skipped, 'n': len(good),
+            'n_rejected': len(cycles) - len(good),
+            'ratio_mean': stat('ratio', np.mean),
+            'ratio_std': stat('ratio', np.std) if len(good) > 1 else float('nan'),
+            't_open_mean': stat('t_open', np.mean),
+            't_cons_mean': stat('t_cons', np.mean),
+            't_dead_mean': stat('t_dead', np.mean),
+            'smooth_s': w_eff, 'open_s': open_s,
+            'recipe_offset_s': recipe_offset,
+            'method': 'recipe' if open_s is not None else 'detected'}
+
+
+def _last_knee(tu, vu, i0, i1, max_iter=4):
+    """G: the knee where the steep consumption rise meets the plateau.
+
+    Fit a hinge from the steepest point of the recovery to the end of the
+    plateau.  If the segment after the knee is still rising at more than
+    KNEE_RATIO of the slope before it, the knee is an intermediate bend of
+    the rise, so fit again from there.  A plateau that keeps creeping up
+    (Fig. 3 of the MME paper: 0.70 -> 0.77 over the dead time) is well below
+    that ratio and does not move G.
+    """
+    for _ in range(max_iter):
+        if i1 - i0 < 7:
+            return None
+        h = hinge_fit(tu[i0:i1 + 1], vu[i0:i1 + 1])
+        if h is None or h['slope_left'] <= 0:
+            return None
+        if h['slope_right'] < KNEE_RATIO * h['slope_left']:
+            return h
+        ig = int(np.searchsorted(tu, h['t']))
+        if ig <= i0:
+            return None
+        i0 = ig
+    return None
 
 
 # ---------------------------------------------------------------------------
