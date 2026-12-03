@@ -31,7 +31,7 @@ import traceback
 from datetime import datetime
 from collections import deque
 
-__version__ = "2.2.2"
+__version__ = "2.3.0"
 
 
 def _installed_backends():
@@ -179,7 +179,8 @@ import vrheed_analysis as va
 
 try:
     from PyQt5.QtWidgets import (
-        QApplication, QMainWindow, QWidget, QLabel, QSplitter,
+        QApplication, QMainWindow, QWidget, QLabel, QSplitter, QScrollArea,
+        QFrame,
         QVBoxLayout, QHBoxLayout, QGridLayout, QGroupBox,
         QSlider, QPushButton, QRadioButton, QButtonGroup,
         QFileDialog, QMessageBox, QSizePolicy, QDoubleSpinBox,
@@ -256,6 +257,14 @@ PLAY_TICK_MS = 15
 # ROI costs more than the whole frame pipeline; four times a second is faster
 # than anyone reads the numbers.
 FFT_REFRESH_S = 0.25
+
+# MME cycle analysis refresh period.  It walks the whole selection with a
+# hinge fit per point; once a second is plenty during a live growth.
+MME_REFRESH_S = 1.0
+
+# Marker colour per MME point: opening, bump, shutter close, consumption end.
+MME_POINT_STYLE = {'A': ('t', (46, 204, 113)), 'B': ('o', (241, 196, 15)),
+                   'F': ('t1', (231, 76, 60)), 'G': ('s', (52, 152, 219))}
 
 COLORMAPS = [
     ('Plasma',  cv2.COLORMAP_PLASMA),
@@ -510,6 +519,23 @@ class VRHEED_App(QMainWindow):
         self._last_fft_time  = 0.0
         self._fft_dirty      = True
 
+        # MME shutter-cycle analysis (active ROI only).  The result is
+        # recomputed at most every MME_REFRESH_S, and once more shortly after
+        # the selection or a setting stops changing (self._mme_timer), so it
+        # is never left stale while paused.
+        self._mme_result     = {}
+        self._mme_key        = None
+        self._mme_last_time  = 0.0
+        self._mme_items      = []       # plot items for the A/B/F/G markers
+        self._mme_plotted    = None     # (t, y) of the active ROI as drawn
+        # Smoothed-derivative cache per ROI: idx -> (t, dI/dt), refreshed with
+        # the spectra rather than per frame.
+        self._deriv_cache    = {}
+        self._mme_timer = QTimer(self)
+        self._mme_timer.setSingleShot(True)
+        self._mme_timer.setInterval(300)
+        self._mme_timer.timeout.connect(lambda: self._refresh_mme(force=True))
+
         self._lattice_K   = None    # calibration constant (A * px)
         self._a_ref       = None    # reference lattice constant for strain
         self._last_spacing_px = float('nan')
@@ -669,9 +695,31 @@ class VRHEED_App(QMainWindow):
         # are pushed off the bottom of the window, so it is deliberately only
         # as large as the tallest tab now needs.
         self.tabs.setMaximumHeight(340)
-        dash_layout.addWidget(self.tabs)
 
-        dash_layout.addWidget(self._build_metrics_group())
+        # Controls and metrics scroll in their own pane above the plots, and a
+        # splitter handle sits between the two.  On a laptop-height screen the
+        # fixed controls otherwise leave the plots a few pixels tall, worst of
+        # all with the dI/dt panel open.
+        top = QWidget()
+        top_lay = QVBoxLayout(top)
+        top_lay.setContentsMargins(0, 0, 0, 0)
+        top_lay.setSpacing(5)
+        top_lay.addWidget(self.tabs)
+        top_lay.addWidget(self._build_metrics_group())
+        self.dash_scroll = QScrollArea()
+        self.dash_scroll.setWidget(top)
+        self.dash_scroll.setWidgetResizable(True)
+        self.dash_scroll.setFrameShape(QFrame.NoFrame)
+        self.dash_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.dash_scroll.setMinimumHeight(120)
+        self.dash_scroll.setStyleSheet("QScrollArea{background:#2c3e50;}")
+        self.dash_splitter = QSplitter(Qt.Vertical)
+        self.dash_splitter.setHandleWidth(6)
+        self.dash_splitter.setChildrenCollapsible(False)
+        self.dash_splitter.setStyleSheet(
+            "QSplitter::handle { background: #7f8c8d; border-radius: 3px; }"
+            "QSplitter::handle:hover { background: #1abc9c; }")
+        self.dash_splitter.addWidget(self.dash_scroll)
 
         # Intensity vs Time plot ───────────────────────────────────────────
         time_ctrl = QHBoxLayout()
@@ -688,12 +736,53 @@ class VRHEED_App(QMainWindow):
         btn_fitx.setFixedWidth(48)
         btn_fitx.setToolTip("Set the time axis to span all recorded data")
         btn_fitx.clicked.connect(self._fit_x_range)
+        self.time_deriv_cb = QCheckBox("dI/dt")
+        self.time_deriv_cb.setToolTip(
+            "Show a dI/dt panel under the time plot: the smoothed time\n"
+            "derivative of every ROI (Savitzky-Golay, window set by\n"
+            "'MME smooth' on the Analysis tab), on the same time axis.")
+        self.time_deriv_cb.toggled.connect(self._on_deriv_toggled)
+        self.time_mme_cb = QCheckBox("MME points")
+        self.time_mme_cb.setToolTip(
+            "Find the metal-modulated-epitaxy shutter-cycle points in the\n"
+            "selected region of the active ROI and mark them on the trace:\n"
+            "  A  shutter opens        B  bump after opening\n"
+            "  F  shutter closes       G  excess metal consumed\n"
+            "III/V = (G - A) / (F - A) per cycle; summary in Growth Metrics.\n"
+            "Select whole cycles, each with a dead-time plateau before and after.")
+        self.time_mme_cb.toggled.connect(self._on_mme_toggled)
         time_ctrl.addWidget(self.time_logy_cb)
         time_ctrl.addWidget(self.time_norm_cb)
         time_ctrl.addWidget(self.time_bg_cb)
         time_ctrl.addStretch()
         time_ctrl.addWidget(btn_fitx)
-        dash_layout.addLayout(time_ctrl)
+        # Analysis overlays on their own row, so the display toggles above
+        # keep their full labels.
+        time_ctrl2 = QHBoxLayout()
+        self.show_fft_cb = QCheckBox("FFT")
+        self.show_fft_cb.setChecked(True)
+        self.show_fft_cb.setToolTip(
+            "Show the FFT spectrum panel.  Hiding it only hides the plot: the\n"
+            "growth-rate numbers in Growth Metrics are still computed.")
+        time_ctrl2.addWidget(self.time_deriv_cb)
+        time_ctrl2.addWidget(self.time_mme_cb)
+        time_ctrl2.addWidget(self.show_fft_cb)
+        time_ctrl2.addStretch()
+
+        # The three plots share a vertical splitter, so the operator can give
+        # the time trace, dI/dt or the spectrum the room they need.
+        self.plot_splitter = QSplitter(Qt.Vertical)
+        self.plot_splitter.setHandleWidth(6)
+        self.plot_splitter.setChildrenCollapsible(False)
+        self.plot_splitter.setStyleSheet(
+            "QSplitter::handle { background: #7f8c8d; border-radius: 3px; }"
+            "QSplitter::handle:hover { background: #1abc9c; }")
+        time_pane = QWidget()
+        tp = QVBoxLayout(time_pane)
+        tp.setContentsMargins(0, 0, 0, 0)
+        tp.setSpacing(2)
+        tp.addLayout(time_ctrl)
+        tp.addLayout(time_ctrl2)
 
         self.plot_time = pg.PlotWidget(title="Intensity vs Time")
         self.plot_time.showGrid(x=True, y=True, alpha=0.3)
@@ -707,6 +796,11 @@ class VRHEED_App(QMainWindow):
         self.plot_time.setClipToView(True)
         self.time_logy_cb.toggled.connect(
             lambda v: self.plot_time.setLogMode(y=v))
+        # MME text labels sit in view coordinates (log10 y on a log axis), so
+        # re-place them at once; otherwise, while paused, they stay where they
+        # were and stretch the autorange.
+        self.time_logy_cb.toggled.connect(
+            lambda _v: self._draw_mme_markers() if self.time_mme_cb.isChecked() else None)
         # Draggable region selector (replaces matplotlib SpanSelector)
         self.region = pg.LinearRegionItem(
             brush=pg.mkBrush(26, 188, 156, 40),
@@ -714,14 +808,46 @@ class VRHEED_App(QMainWindow):
         self.region.setZValue(10)
         self.plot_time.addItem(self.region)
         self.region.sigRegionChanged.connect(self._on_region_changed)
-        dash_layout.addWidget(self.plot_time, stretch=2)
+        self.plot_time.setMinimumHeight(80)
+        tp.addWidget(self.plot_time)
+        self.plot_splitter.addWidget(time_pane)
+
+        # dI/dt panel ──────────────────────────────────────────────────────
+        # Its own plot, x-linked to the time plot so zoom and pan follow.
+        # Hidden until the dI/dt box is ticked.
+        self.plot_deriv = pg.PlotWidget(title="dI/dt  (smoothed)")
+        self.plot_deriv.showGrid(x=True, y=True, alpha=0.3)
+        self.plot_deriv.setLabel('bottom', 'Time', units='s')
+        self.plot_deriv.setLabel('left', 'per s')
+        self.plot_deriv.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.plot_deriv.setDownsampling(auto=True, mode='peak')
+        self.plot_deriv.setClipToView(True)
+        self.plot_deriv.setXLink(self.plot_time)
+        zero = pg.InfiniteLine(pos=0.0, angle=0,
+                               pen=pg.mkPen('#95a5a6', width=1, style=Qt.DashLine))
+        self.plot_deriv.addItem(zero)
+        # Shows the selection; it is dragged on the time plot.
+        self.deriv_region = pg.LinearRegionItem(
+            brush=pg.mkBrush(26, 188, 156, 25),
+            pen=pg.mkPen('#1abc9c', width=1), movable=False)
+        self.deriv_region.setZValue(10)
+        self.plot_deriv.addItem(self.deriv_region)
+        self.plot_deriv.setMinimumHeight(80)
+        self.plot_deriv.setVisible(False)
+        self.plot_splitter.addWidget(self.plot_deriv)
+        self.deriv_curves = {}
 
         # FFT Spectrum plot ────────────────────────────────────────────────
         fft_ctrl = QHBoxLayout()
         self.fft_logy_cb = QCheckBox("Log Y")
         fft_ctrl.addWidget(self.fft_logy_cb)
         fft_ctrl.addStretch()
-        dash_layout.addLayout(fft_ctrl)
+        fft_pane = QWidget()
+        self.fft_pane = fft_pane
+        fp = QVBoxLayout(fft_pane)
+        fp.setContentsMargins(0, 0, 0, 0)
+        fp.setSpacing(2)
+        fp.addLayout(fft_ctrl)
 
         self.plot_fft = pg.PlotWidget(title="FFT Spectrum")
         self.plot_fft.showGrid(x=True, y=True, alpha=0.3)
@@ -734,7 +860,16 @@ class VRHEED_App(QMainWindow):
             lambda v: self.plot_fft.setLogMode(y=v))
         self.fmax_spin.valueChanged.connect(
             lambda v: self.plot_fft.setXRange(0, v, padding=0))
-        dash_layout.addWidget(self.plot_fft, stretch=2)
+        self.plot_fft.setMinimumHeight(70)
+        fp.addWidget(self.plot_fft)
+        self.plot_splitter.addWidget(fft_pane)
+        self.show_fft_cb.toggled.connect(self.fft_pane.setVisible)
+        self.plot_splitter.setSizes([400, 0, 300])
+        self.dash_splitter.addWidget(self.plot_splitter)
+        self.dash_splitter.setStretchFactor(0, 0)
+        self.dash_splitter.setStretchFactor(1, 1)
+        self.dash_splitter.setSizes([top.sizeHint().height(), 400])
+        dash_layout.addWidget(self.dash_splitter, stretch=1)
 
         # Buttons ──────────────────────────────────────────────────────────
         btn_row = QHBoxLayout()
@@ -829,6 +964,9 @@ class VRHEED_App(QMainWindow):
         act(m, "&Snap image…", self._snap_image, "Ctrl+S")
         act(m, "&Record video…", self._toggle_recording, "Ctrl+R")
         act(m, "Save &CSV…", self._save_csv, "Ctrl+E")
+        act(m, "Export &MME cycles…", self._export_mme, None,
+            "Write the A/B/F/G times and III/V ratio of every MME shutter "
+            "cycle in the selected region of the active ROI")
         m.addSeparator()
         act(m, "Save ROIs…", self._save_session)
         act(m, "Load ROIs…", self._load_session)
@@ -1200,13 +1338,41 @@ class VRHEED_App(QMainWindow):
         self.track_combo.currentIndexChanged.connect(self._on_track_changed)
         g.addWidget(self.track_combo, 4, 1, 1, 3)
 
+        g.addWidget(QLabel("MME smooth (s):"), 5, 0, alignment=Qt.AlignRight)
+        self.mme_smooth_spin = QDoubleSpinBox()
+        self.mme_smooth_spin.setRange(0.03, 10.0); self.mme_smooth_spin.setValue(0.30)
+        self.mme_smooth_spin.setSingleStep(0.05); self.mme_smooth_spin.setDecimals(2)
+        self.mme_smooth_spin.setFixedWidth(75)
+        self.mme_smooth_spin.setToolTip(
+            "Savitzky-Golay window for dI/dt and for FINDING the MME cycles.\n"
+            "It does not set the timing: A, F and G come from straight-line\n"
+            "fits to the raw trace.  Raise it if noisy data finds too few\n"
+            "cycles; keep it well below the shutter open time.")
+        self.mme_smooth_spin.valueChanged.connect(self._on_mme_param_changed)
+        g.addWidget(self.mme_smooth_spin, 5, 1)
+
+        g.addWidget(QLabel("Shutter open (s):"), 5, 2, alignment=Qt.AlignRight)
+        self.mme_open_spin = QDoubleSpinBox()
+        self.mme_open_spin.setRange(0.0, 600.0); self.mme_open_spin.setValue(0.0)
+        self.mme_open_spin.setSingleStep(0.1); self.mme_open_spin.setDecimals(2)
+        self.mme_open_spin.setFixedWidth(75)
+        self.mme_open_spin.setSpecialValueText("detect")
+        self.mme_open_spin.setToolTip(
+            "Ga shutter open time from the growth recipe.\n"
+            "'detect' (0): A and F are both found in the trace.\n"
+            "A value: only the sharper shutter edge (A or F) comes from the\n"
+            "data, the other is that edge \u00b1 the open time. Use it when you\n"
+            "know it: F is often a gentle kink and the main error source.")
+        self.mme_open_spin.valueChanged.connect(self._on_mme_param_changed)
+        g.addWidget(self.mme_open_spin, 5, 3)
+
         self.osc_note = QLabel("")
         self.osc_note.setStyleSheet("color:#bdc3c7;font-size:9pt;")
         self.osc_note.setWordWrap(True)
-        g.addWidget(self.osc_note, 5, 0, 1, 4)
+        g.addWidget(self.osc_note, 6, 0, 1, 4)
 
         g.setColumnStretch(1, 1)
-        g.setRowStretch(6, 1)
+        g.setRowStretch(7, 1)
         return page
 
     def _build_lattice_tab(self):
@@ -1390,6 +1556,19 @@ class VRHEED_App(QMainWindow):
             "the oscillation amplitude, and the thickness deposited over the\n"
             "selection.")
         met_grid.addWidget(self.fit_label, 4, 0, 1, 4)
+
+        self.mme_label = QLabel("")
+        self.mme_label.setStyleSheet("color:#f1c40f;font-size:9pt;")
+        self.mme_label.setWordWrap(True)
+        self.mme_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.mme_label.setToolTip(
+            "MME shutter-cycle analysis of the selected region.\n"
+            "Times are mean over the complete cycles found; ± is the scatter\n"
+            "between cycles.  III/V = growth time / open time = (G-A)/(F-A),\n"
+            "the metal / active-N flux ratio while the shutter is open if no\n"
+            "metal desorbs.  File > Export MME cycles writes every cycle.")
+        self.mme_label.setVisible(False)
+        met_grid.addWidget(self.mme_label, 6, 0, 1, 4)
 
         # Label showing which ROI drives the metrics panel and FFT peak dot
         self.active_roi_label = QLabel("Metrics: no ROIs yet")
@@ -2626,6 +2805,8 @@ class VRHEED_App(QMainWindow):
             self.plot_time.removeItem(self.time_curves.pop(idx))
         for idx in set(self.fft_curves) - current:
             self.plot_fft.removeItem(self.fft_curves.pop(idx))
+        for idx in set(self.deriv_curves) - current:
+            self.plot_deriv.removeItem(self.deriv_curves.pop(idx))
         for idx in set(self.peak_markers) - current:
             self.plot_fft.removeItem(self.peak_markers.pop(idx))
         for idx in set(self._fft_cache) - current:
@@ -2667,6 +2848,22 @@ class VRHEED_App(QMainWindow):
                 self.time_curves[i] = self.plot_time.plot(x=t_sec, y=plot_data, pen=pen)
             else:
                 self.time_curves[i].setData(x=t_sec, y=plot_data)
+            if i == self._mme_roi_index():
+                self._mme_plotted = (t_sec, plot_data)
+
+            if self.time_deriv_cb.isChecked():
+                # Smoothed dI/dt of the raw values, recomputed with the
+                # spectra (not per frame) and whenever this ROI has none yet.
+                if do_fft or i not in self._deriv_cache:
+                    sd = va.smooth_derivative(t_sec, data,
+                                              self.mme_smooth_spin.value())
+                    self._deriv_cache[i] = ((sd[0], sd[2]) if sd is not None
+                                            else (t_sec[:0], data[:0]))
+                dt_, dd_ = self._deriv_cache[i]
+                if i not in self.deriv_curves:
+                    self.deriv_curves[i] = self.plot_deriv.plot(x=dt_, y=dd_, pen=pen)
+                else:
+                    self.deriv_curves[i].setData(x=dt_, y=dd_)
 
             if do_fft:
                 # Region bounds are seconds; find them in this ROI's own timeline.
@@ -2720,9 +2917,18 @@ class VRHEED_App(QMainWindow):
 
         # Y label follows whatever the ROIs are tracking.
         keys = {r.get('metric', 'mean') for r in self.roi_boxes}
-        self.plot_time.setLabel(
-            'left', ROI_METRIC_LABEL[next(iter(keys))] if len(keys) == 1
-            else "Mixed metrics")
+        ylabel = (ROI_METRIC_LABEL[next(iter(keys))] if len(keys) == 1
+                  else "Mixed metrics")
+        self.plot_time.setLabel('left', ylabel)
+        if self.time_deriv_cb.isChecked():
+            self.plot_deriv.setLabel('left', f"d/dt of {ylabel.lower()} (per s)")
+
+        if self.time_mme_cb.isChecked():
+            self._refresh_mme()
+            # Redrawn with the spectra (4 Hz), so markers follow a live,
+            # normalized trace without re-creating items every frame.
+            if do_fft:
+                self._draw_mme_markers()
 
         # Extend the x range only when data reaches 90% of the right edge, and
         # extend it by a large factor so the rescale is rare — a small nudge
@@ -2816,8 +3022,285 @@ class VRHEED_App(QMainWindow):
         # _update_plots against each ROI's own timestamps.
         lo, hi = self.region.getRegion()
         self.selected_range = (lo, hi)
+        self.deriv_region.setRegion((lo, hi))
+        self._schedule_mme()
         if self.histories:
             self._update_plots(force=True)
+
+    # -----------------------------------------------------------------------
+    # MME shutter-cycle analysis
+    # -----------------------------------------------------------------------
+
+    def _mme_roi_index(self):
+        """The ROI the metric panel (and so the MME analysis) follows."""
+        if 0 <= self.active_roi < len(self.roi_boxes):
+            return self.active_roi
+        return 0 if self.histories else None
+
+    def _on_deriv_toggled(self, on):
+        self.plot_deriv.setVisible(on)
+        if on:
+            # Give the new panel a fair share instead of a sliver.
+            # Three plots need roughly 500 px; take it from the scrolling
+            # controls pane if the plots have less, leaving it >= 150 px.
+            d = self.dash_splitter.sizes()
+            want = 500
+            if d[1] < want and sum(d) > 0:
+                plots = min(want, max(sum(d) - 150, d[1]))
+                self.dash_splitter.setSizes([sum(d) - plots, plots])
+            sizes = self.plot_splitter.sizes()
+            total = max(sum(sizes), 300)
+            self.plot_splitter.setSizes(
+                [int(total * 0.45), int(total * 0.35), int(total * 0.20)])
+        if not on:
+            for c in self.deriv_curves.values():
+                self.plot_deriv.removeItem(c)
+            self.deriv_curves.clear()
+        self._deriv_cache = {}
+        self._fft_dirty = True
+        if self.histories:
+            self._update_plots(force=True)
+            self.plot_deriv.enableAutoRange(axis='y')
+            if self.time_mme_cb.isChecked():
+                self._draw_mme_markers()
+
+    def _on_mme_toggled(self, on):
+        self.mme_label.setVisible(on)
+        if not on:
+            self._reset_mme()
+            return
+        self._schedule_mme()
+
+    def _on_mme_param_changed(self, *_):
+        # dI/dt uses the same window, so redraw it too.
+        self._deriv_cache = {}
+        self._fft_dirty = True
+        self._schedule_mme()
+
+    def _schedule_mme(self):
+        """Recompute shortly after the selection/settings stop changing.
+
+        A drag fires sigRegionChanged for every pixel; recomputing on each
+        would stall the UI, and relying on the periodic refresh would leave
+        the result stale while paused.  The single-shot timer restarts on
+        every change and fires once things settle.
+        """
+        self._mme_key = None
+        timer = getattr(self, '_mme_timer', None)
+        if timer is not None and self.time_mme_cb.isChecked():
+            timer.start()
+
+    def _reset_mme(self):
+        self._mme_result = {}
+        self._mme_key = None
+        self._mme_plotted = None
+        self._clear_mme_markers()
+        if hasattr(self, 'mme_label'):
+            self.mme_label.setText("")
+
+    def _clear_mme_markers(self):
+        for plot, item in self._mme_items:
+            plot.removeItem(item)
+        self._mme_items = []
+
+    def _mme_selection(self, i):
+        """(t, v) of ROI ``i`` inside the selected region, or None.
+
+        Unlike the FFT path this never falls back to the whole trace: a cycle
+        analysis of data the user did not select would be a wrong answer.
+        """
+        if i is None or i not in self.histories:
+            return None
+        t = np.array(self.times[i], dtype=np.float64)
+        v = np.array(self.histories[i], dtype=np.float64)
+        n = min(t.size, v.size)
+        t, v = t[-n:], v[-n:]
+        lo, hi = self.selected_range
+        if hi > lo:
+            a = int(np.searchsorted(t, lo, side='left'))
+            b = int(np.searchsorted(t, hi, side='right'))
+            t, v = t[a:b], v[a:b]
+        return (t, v) if t.size >= 16 else None
+
+    def _mme_params(self):
+        op = self.mme_open_spin.value()
+        return self.mme_smooth_spin.value(), (op if op > 0 else None)
+
+    def _compute_mme(self, i):
+        sel = self._mme_selection(i)
+        if sel is None:
+            return None
+        smooth, op = self._mme_params()
+        return va.mme_cycles(sel[0], sel[1], smooth_s=smooth, open_s=op)
+
+    def _refresh_mme(self, force=False):
+        if not self.time_mme_cb.isChecked():
+            return
+        i = self._mme_roi_index()
+        if i is None:
+            self._reset_mme()
+            return
+        # The last timestamp, not the sample count: once the history deque is
+        # full its length stops changing while new cycles keep arriving.
+        tt = self.times.get(i)
+        last_t = tt[-1] if tt else None
+        key = (i, self.selected_range, self._mme_params(), last_t)
+        now = time.monotonic()
+        if not force and (key == self._mme_key
+                          or now - self._mme_last_time < MME_REFRESH_S):
+            return
+        self._mme_key = key
+        self._mme_last_time = now
+        metric = (self.roi_boxes[i].get('metric', 'mean')
+                  if i < len(self.roi_boxes) else 'mean')
+        res = self._compute_mme(i)
+        self._mme_result = res or {}
+        self._update_mme_label(i, res, metric)
+        self._draw_mme_markers()
+
+    def _update_mme_label(self, i, res, metric):
+        if metric not in ('mean', 'max', 'min', 'sum'):
+            note = (f"MME: ROI {i} is tracking "
+                    f"{ROI_METRIC_LABEL[metric].lower()}, not intensity; "
+                    f"the points below may not mean anything.  ")
+        else:
+            note = "MME: "
+        if res is None:
+            self.mme_label.setText(note + "select at least one whole shutter cycle.")
+            return
+        if not res or not res.get('cycles'):
+            skipped = len(res.get('skipped', [])) if res else 0
+            extra = f" ({skipped} partial)" if skipped else ""
+            self.mme_label.setText(
+                note + f"no complete cycle in the selection{extra}.  Each needs "
+                f"a dead-time plateau before A and after G.")
+            return
+
+        def pm(key):
+            v = np.array([c[key] for c in res['cycles']], dtype=np.float64)
+            v = v[np.isfinite(v)]
+            if v.size == 0:
+                return "---"
+            return (f"{v.mean():.2f} ± {v.std():.2f} s" if v.size > 1
+                    else f"{v.mean():.2f} s")
+
+        n, nrej = res['n'], res['n_rejected']
+        if n:
+            r = (f"III/V = {res['ratio_mean']:.3f} ± {res['ratio_std']:.3f}"
+                 if n > 1 else f"III/V = {res['ratio_mean']:.3f}")
+        else:
+            r = "III/V unresolved"
+        rej = f", {nrej} unresolved" if nrej else ""
+        method = ("A from recipe" if res['method'] == 'recipe'
+                  else "A detected")
+        self.mme_label.setText(
+            f"{note}{n} cycle{'s' if n != 1 else ''}{rej} · {r} · "
+            f"open {pm('t_open')} · consumption "
+            f"{pm('t_cons')} · dead {pm('t_dead')}"
+            f" · {method}")
+
+    def _draw_mme_markers(self):
+        """Place the A/B/F/G markers on the curve as it is drawn now.
+
+        Re-run every redraw: the y values are interpolated from whatever is
+        plotted (normalized, background-subtracted or dI/dt), and Normalize
+        rescales the trace every frame during acquisition.
+        """
+        self._clear_mme_markers()
+        res = self._mme_result
+        if not res or not res.get('cycles'):
+            return
+        targets = [(self.plot_time, getattr(self, '_mme_plotted', None),
+                    self.time_logy_cb.isChecked())]
+        if self.time_deriv_cb.isChecked():
+            targets.append((self.plot_deriv,
+                            self._deriv_cache.get(self._mme_roi_index()), False))
+        cycles = res['cycles']
+        label = len(cycles) <= 30
+        for plot, plotted, log_y in targets:
+            if plotted is None:
+                continue
+            pt, py = (np.asarray(a, dtype=np.float64) for a in plotted)
+            if pt.size < 2:
+                continue
+            for key, (symbol, color) in MME_POINT_STYLE.items():
+                xs = np.array([c[key] for c in cycles if np.isfinite(c[key])
+                               and not (key == 'B' and c['B'] == c['A'])])
+                if xs.size == 0:
+                    continue
+                ys = np.interp(xs, pt, py)
+                if log_y:
+                    keep = ys > 0
+                    xs, ys = xs[keep], ys[keep]
+                item = pg.PlotDataItem(xs, ys, pen=None, symbol=symbol,
+                                       symbolSize=10,
+                                       symbolPen=pg.mkPen('w', width=1),
+                                       symbolBrush=pg.mkBrush(*color))
+                item.setZValue(20)
+                plot.addItem(item)
+                self._mme_items.append((plot, item))
+                if label:
+                    for x, y in zip(xs, ys):
+                        txt = pg.TextItem(key, color=color, anchor=(0.5, 1.3))
+                        # TextItem is placed in view coordinates, which are
+                        # log10(y) on a log axis.
+                        txt.setPos(float(x),
+                                   float(np.log10(y)) if log_y else float(y))
+                        txt.setZValue(21)
+                        plot.addItem(txt)
+                        self._mme_items.append((plot, txt))
+
+    def _export_mme(self, path=None):
+        i = self._mme_roi_index()
+        res = self._compute_mme(i) if i is not None else None
+        if not res or not res.get('cycles'):
+            QMessageBox.information(
+                self, "Export MME cycles",
+                "No complete MME shutter cycle in the selected region of the "
+                "active ROI.\n\nSelect one or more whole cycles, each with a "
+                "dead-time plateau before the shutter opens and after the "
+                "recovery.")
+            return
+        path = self._path_arg(path)
+        if path is None:
+            default_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_MME.csv")
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Export MME cycles", self._dialog_path(default_name),
+                "CSV (*.csv)")
+            if not path:
+                return
+        self._remember_dir(path)
+        smooth, op = self._mme_params()
+        lo, hi = self.selected_range
+        cols = ['A', 'A_err', 'B', 'F', 'F_err', 'G', 'G_err', 't_open',
+                't_cons', 't_growth', 't_dead', 'ratio', 'ratio_err', 'P', 'I_F']
+        with open(path, 'w', newline='') as f:
+            f.write("# VRHEED MME shutter-cycle export\n")
+            for key, val in self._collect_metadata():
+                f.write(f"# {key}: {val}\n")
+            f.write(f"# ROI: {i}\n")
+            f.write(f"# selection_s: {lo:.4f} to {hi:.4f}\n" if hi > lo
+                    else "# selection_s: whole trace\n")
+            f.write(f"# smoothing_s (effective): {res['smooth_s']:.4f}\n")
+            f.write(f"# A: {'recipe, open time ' + format(op, 'g') + ' s' if op else 'detected'}\n")
+            f.write("# Times in seconds on the ROI timeline; *_err are 1-sigma\n"
+                    "# from the hinge fits.  ratio = (G - A) / (F - A) = III/V.\n"
+                    "# P plateau and I_F trough levels are in the ROI's units.\n")
+            f.write(f"# summary: n={res['n']} unresolved={res['n_rejected']} "
+                    f"ratio_mean={res['ratio_mean']:.5g} "
+                    f"ratio_std={res['ratio_std']:.5g}\n")
+            for t_s, why in res.get('skipped', []):
+                f.write(f"# skipped trough at {t_s:.3f} s: {why}\n")
+            f.write("#\n")
+            w = csv.writer(f)
+            w.writerow(['cycle'] + cols + ['note'])
+            for k, c in enumerate(res['cycles']):
+                w.writerow([k] + [f"{c[key]:.5f}" if np.isfinite(c[key]) else ''
+                                  for key in cols] + [c['note']])
+        self.statusBar().showMessage(
+            f"Saved {len(res['cycles'])} MME cycle"
+            f"{'s' if len(res['cycles']) != 1 else ''} → "
+            f"{os.path.basename(path)}", 6000)
 
     def _fit_x_range(self):
         t_max = max((tt[-1] for tt in self.times.values() if tt), default=0.0)
@@ -2950,6 +3433,7 @@ class VRHEED_App(QMainWindow):
         their last selection, which is what a new ROI will inherit.
         """
         self._fft_dirty = True
+        self._schedule_mme()
         # The peak-count and damped-sine lines have their own 0.5 s throttle
         # (_update_metric_panel); without this they keep showing the previous
         # ROI's numbers for up to half a second after the switch.
@@ -2986,6 +3470,8 @@ class VRHEED_App(QMainWindow):
         self.histories[self.active_roi].clear()
         self.times[self.active_roi].clear()
         self._fft_cache.pop(self.active_roi, None)
+        self._deriv_cache.pop(self.active_roi, None)
+        self._reset_mme()
         self._fft_dirty = True
         self.statusBar().showMessage(
             f"ROI {self.active_roi} now tracks {ROI_METRIC_LABEL[key].lower()} "
@@ -3032,6 +3518,8 @@ class VRHEED_App(QMainWindow):
         # now attached to the wrong ROI.
         self._roi_cache = {}
         self._fft_cache = {}
+        self._deriv_cache = {}
+        self._reset_mme()
         self.active_roi = -1
         self._sync_metric_combo()
         if not self.roi_boxes:
@@ -3040,9 +3528,13 @@ class VRHEED_App(QMainWindow):
     def _clear_rois(self):
         self.roi_boxes = []; self.histories = {}; self.times = {}
         self.active_roi = -1; self._roi_cache = {}; self._fft_cache = {}
+        self._deriv_cache = {}
+        self._reset_mme()
         self._fft_dirty = True
         for c in list(self.time_curves.values()): self.plot_time.removeItem(c)
         for c in list(self.fft_curves.values()):  self.plot_fft.removeItem(c)
+        for c in list(self.deriv_curves.values()): self.plot_deriv.removeItem(c)
+        self.deriv_curves.clear()
         for c in list(self.peak_markers.values()): self.plot_fft.removeItem(c)
         for c in list(self.slice_curves.values()): self.plot_slice.removeItem(c)
         for d in list(self.fwhm_items.values()):
@@ -3781,12 +4273,15 @@ class VRHEED_App(QMainWindow):
             'analysis/fmin':         self.fmin_spin,
             'analysis/fmax':         self.fmax_spin,
             'analysis/history_min':  self.hist_spin,
+            'analysis/mme_smooth_s': self.mme_smooth_spin,
+            'analysis/mme_open_s':   self.mme_open_spin,
             'display/colormap':      self.cmap_combo,
             'display/contrast_auto': self.contrast_auto_cb,
             'display/level_lo':      self.level_lo,
             'display/level_hi':      self.level_hi,
             'display/gamma':         self.gamma_spin,
             'display/avg_n':         self.avg_spin,
+            'display/show_fft':      self.show_fft_cb,
             'sim/on':                self.sim_on_cb,
             'sim/a':                 self.sim_a,
             'sim/b':                 self.sim_b,
@@ -3865,7 +4360,9 @@ class VRHEED_App(QMainWindow):
 
         for key, restore in (('window/geometry', self.restoreGeometry),
                              ('window/main_splitter', self.main_splitter.restoreState),
-                             ('window/left_splitter', self.left_splitter.restoreState)):
+                             ('window/left_splitter', self.left_splitter.restoreState),
+                             ('window/plot_splitter', self.plot_splitter.restoreState),
+                             ('window/dash_splitter', self.dash_splitter.restoreState)):
             try:
                 ba = s.value(key)
                 if isinstance(ba, QByteArray) and not ba.isEmpty():
@@ -3907,6 +4404,8 @@ class VRHEED_App(QMainWindow):
         s.setValue('window/geometry', self.saveGeometry())
         s.setValue('window/main_splitter', self.main_splitter.saveState())
         s.setValue('window/left_splitter', self.left_splitter.saveState())
+        s.setValue('window/plot_splitter', self.plot_splitter.saveState())
+        s.setValue('window/dash_splitter', self.dash_splitter.saveState())
         s.setValue('files/last_dir', self._last_dir)
         s.setValue('camera/last_key',
                    self.cam_info.key if self.cam_info else self._last_cam_key)
@@ -3923,6 +4422,9 @@ class VRHEED_App(QMainWindow):
         self._last_dir = ""
         self.main_splitter.setSizes([1140, 460])
         self.left_splitter.setSizes([750, 200])
+        self.plot_splitter.setSizes([400, 0, 300])
+        self.dash_splitter.setSizes(
+            [self.dash_scroll.widget().sizeHint().height(), 400])
         logger.info("Settings reset to defaults")
         self.statusBar().showMessage(
             "Settings reset to defaults (ROIs and camera settings untouched).", 6000)

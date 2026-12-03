@@ -1,7 +1,7 @@
 # VRHEED — Precision Analyzer
 
 Live RHEED acquisition and analysis for whatever camera is on your chamber,
-plus offline re-analysis of recorded growths.  Version 2.2.2.
+plus offline re-analysis of recorded growths.  Version 2.3.0.
 
 ```
 main.py             Qt application — display, ROIs, plots, settings, log
@@ -10,7 +10,7 @@ vrheed_cameras.py   Camera backends. One interface over FLIR, Basler, Allied
                     screen capture and a simulated source.
 vrheed_analysis.py  All physics and signal processing. No Qt, no OpenCV,
                     no camera driver, so it runs and can be tested anywhere.
-test_analysis.py    84 self-checks with known answers.  python test_analysis.py
+test_analysis.py    130 self-checks with known answers.  python test_analysis.py
 test_app_smoke.py   End-to-end GUI test in file mode, no camera needed.
                     QT_QPA_PLATFORM=offscreen python test_app_smoke.py
 test_cameras.py     Camera backends and the source chooser, no camera needed.
@@ -400,6 +400,100 @@ streaks* sets px/mm from the measured spacing in one click.
 **Saturation indicator** in the status bar. Clipped pixels flatten the tops of
 the oscillations and bias both FFT amplitude and any width measurement.
 
+## MME shutter-cycle analysis
+
+For metal-modulated epitaxy, where the metal shutter cycles and the nitrogen
+plasma stays on. Each cycle of the specular intensity has the points defined
+by the Doolittle group (ACS Appl. Mater. Interfaces 2020, 12, 37693, Fig. 3):
+
+| Point | What happens |
+|---|---|
+| A | metal shutter opens |
+| B | short bump after opening (N adlayer displaced) |
+| F | shutter closes; the trough ends and the intensity starts to recover |
+| G | excess metal fully consumed; the intensity reaches its plateau |
+
+Open time is A–F, consumption F–G, growth time A–G, dead time G to the next A.
+**III/V = (G − A) / (F − A)**. If no metal desorbs, that is the metal /
+active-N flux ratio *while the shutter is open*. The cycle-averaged ratio is
+(G − A) / (cycle period) instead.
+
+**Using it.** Tick *MME points* above the time plot. Drag the selection over
+one or more whole cycles of the active ROI (tracking mean intensity), each
+with a dead-time plateau before A and after G. A, B, F and G are marked on
+the trace. *Growth Metrics* shows the number of cycles, III/V (mean ± scatter
+between cycles), and the open, consumption and dead times. *File ▸ Export MME
+cycles* writes every cycle with 1σ errors and the reason any cycle was
+skipped. *dI/dt* opens a panel under the time plot with the smoothed
+derivative of every ROI on the same time axis, with the MME points marked
+on it too. *FFT* in the same row hides the FFT panel to give the time plot
+the room; the growth-rate metrics are still computed.
+
+The Analysis tab has two settings:
+
+- *MME smooth (s)* is the Savitzky–Golay window for dI/dt and for finding the
+  cycles.
+- *Shutter open (s)* takes the open time from the recipe. Then only one
+  shutter edge comes from the data — whichever is sharper, A or F — and the
+  other is that edge ± the open time. If both are found and disagree with
+  the recipe, the cycle is flagged. At 0 (*detect*), A and F are both found
+  in the trace. **Use the recipe open time whenever you know it**: on
+  traces shaped like the paper's Fig. 3, F is a gentle kink, and detecting it
+  is the largest error source.
+
+**How the points are timed.** Each point is a least-squares breakpoint
+fitted to the **raw** trace; the smoothed trace only chooses the windows, so
+the smoothing does not move the answer (tested from 0.1 to 1.0 s).
+
+- A: plateau → opening, two straight segments ("hinge"). The A→B rise can
+  be one or two frames; A is then good to a frame.
+- F: decay → recovery. In Fig. 3 both sides are slow and curved (E→F sag,
+  droplet-limited start of the recovery), so each side is a parabola, joined
+  at F, and only the jump in slope places F. The right side is a straight
+  line instead when that fits as well (BIC), as for a recovery that is steep
+  from F on. The window stops before the steep bilayer rise and after any
+  wetting-layer step.
+- G: the end of the steep consumption rise (Fig. 3's shoulder), a hinge
+  from half-way up the recovery into the plateau. A plateau that keeps
+  creeping up through the dead time, as in Fig. 3, does not move it. A
+  recovery that slows in stages is read at its first strong bend.
+
+Errors are 1σ. F's also includes how far F moves when its window is
+narrowed, because a gentle kink in noise moves with its window. A cycle is
+left out of the mean, with the reason in the export, when III/V is less
+certain than ±5 %, or (detect mode) when its open time stands out from the
+other cycles'. A point that cannot be measured is reported as unresolved,
+never guessed: a selection edge that cuts a cycle, no dead time before the
+next opening, or an open time only a few frames long.
+
+**Accuracy on synthetic traces with known answers** (15 noise seeds × 6
+cycles each):
+
+| Trace | Recipe open time | Detected |
+|---|---|---|
+| Fig. 3 shape, III/V 1.8 | 1.815 ± 0.002 | 1.823 ± 0.011 |
+| same, 3 % noise | 1.813 ± 0.010 | 1.78 ± 0.08 |
+| Fig. 3 shape, 5 s open | 1.830 ± 0.004 | 1.86 ± 0.02 |
+| linear recovery, sharp G, III/V 1.8 | 1.796 ± 0.003 | 1.795 ± 0.005 |
+| same, III/V 1.3 | 1.300 ± 0.001 | 1.298 ± 0.002 |
+
+With the recipe open time no cycle was wrong beyond its 3σ error and 5 %;
+detected, about 1 in 15 noisy Fig. 3 cycles was.
+
+The trace checks the recipe open time once per run: the median over cycles
+of detected F − detected A. A recipe off by more than min(0.25 s, 4 %) is
+rejected for every cycle, with the measured open time in the note (*Export
+MME cycles*). A smaller mismatch is added to every III/V error. Below about
+0.1–0.2 s the check cannot tell: detected F itself runs ~0.1 s early on a
+Fig. 3 trace, so a recipe that much off passes and shifts III/V by the same
+fraction (2 % on a 5 s open time). The 1σ errors are statistical; they do
+not include that, or the ~1 % G-shoulder definition below. The remaining offset on
+the Fig. 3 shape (+0.8 %, G ≈ 0.14 s later than the tangent-intersection
+knee) is the difference between two definitions of a smooth shoulder. Read
+G by eye on a shoulder like Fig. 3b and you are uncertain by about as much.
+A 0.8 s open time at 30 fps comes back within 3 %; 0.4 s comes back
+unresolved.
+
 ## Display
 
 Colormap selection, fixed-vs-auto contrast with a *Grab* button, and N-frame
@@ -449,6 +543,14 @@ decimation rule and its amplitude correction, Gaussian and half-max widths
 against each other, streak spacing, the SrTiO₃ lattice round trip, strain sign
 and magnitude, coherence length, reciprocal-basis orthogonality, and that the
 simulated specular spot lands at L·tan θ with (1,0) at λL/a.
+It also runs the MME cycle analysis on synthetic shutter-cycle traces with
+known A, F and G. These cover III/V of 1.3, 1.8 and 2.0, a 0.8 s open time,
+noise, drift, a flat trough, and traces shaped like Fig. 3 of the MME paper
+(slow-then-steep recovery, smooth shoulder at G, creeping plateau) with
+noise, a broad shoulder, 5 s open, III/V 1.5 and 10 fps. It checks that the
+answer does not depend on the smoothing, and that a trace with no dead time,
+a 0.4 s open time or a mid-cycle selection gives no number rather than a
+wrong one.
 
 `test_app_smoke.py` builds a synthetic video whose spot oscillates at exactly
 0.30 Hz, replays it through the real GUI at 10× with no camera and no display,
