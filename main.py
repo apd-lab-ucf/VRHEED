@@ -31,7 +31,7 @@ import traceback
 from datetime import datetime
 from collections import deque
 
-__version__ = "2.3.0"
+__version__ = "2.3.1"
 
 
 def _installed_backends():
