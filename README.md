@@ -421,8 +421,12 @@ active-N flux ratio *while the shutter is open*. The cycle-averaged ratio is
 **Using it.** Tick *MME points* above the time plot. Drag the selection over
 one or more whole cycles of the active ROI (tracking mean intensity), each
 with a dead-time plateau before A and after G. A, B, F and G are marked on
-the trace. *Growth Metrics* shows the number of cycles, III/V (mean ± scatter
-between cycles), and the open, consumption and dead times. *File ▸ Export MME
+the trace, and each cycle's III/V is written in its trough ("?" if it was
+too uncertain to count); with more than 30 cycles in the selection the
+letters and ratios are left off so the trace stays readable. *Growth
+Metrics* shows III/V (mean ± scatter between cycles) and the number of
+cycles in a row next to the growth rates, and a line underneath adds the
+open, consumption and dead times. *File ▸ Export MME
 cycles* writes every cycle with 1σ errors and the reason any cycle was
 skipped. *dI/dt* opens a panel under the time plot with the smoothed
 derivative of every ROI on the same time axis, with the MME points marked

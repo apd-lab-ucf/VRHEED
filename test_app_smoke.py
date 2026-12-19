@@ -276,6 +276,21 @@ win._update_plots(force=True)
 check("MME markers drawn on the time plot", len(win._mme_items) > 0,
       f"{len(win._mme_items)} items")
 
+check("III/V headline sits with the growth rates",
+      win.mme_ratio_value.isVisible()
+      and win.mme_ratio_value.text().startswith(f"{res['ratio_mean']:.3f}")
+      and win.mme_cycles_value.text().startswith(str(res['n'])),
+      f"{win.mme_ratio_value.text()} / {win.mme_cycles_value.text()}")
+ratio_txt = [it.toPlainText() for p, it in win._mme_items
+             if p is win.plot_time and isinstance(it, main.pg.TextItem)
+             and it.toPlainText().startswith("III/V")]
+want = [f"III/V\n{c['ratio']:.2f}" for c in res['cycles']
+        if main.np.isfinite(c['ratio'])]
+check("each cycle's III/V is written on the time plot",
+      len(ratio_txt) == len(res['cycles'])
+      and all(any(t.startswith(w) for t in ratio_txt) for w in want),
+      f"{ratio_txt[:3]}")
+
 mme_csv = os.path.join(_TMP, "mme.csv")
 win._export_mme(mme_csv)
 with open(mme_csv) as f:
@@ -353,6 +368,7 @@ win._delete_roi(mi)
 check("deleting the ROI removes the MME markers", len(win._mme_items) == 0)
 win.time_mme_cb.setChecked(False)
 check("MME label hidden when off", not win.mme_label.isVisible())
+check("III/V headline hidden when off", not win.mme_ratio_value.isVisible())
 
 # --- crash-proofing --------------------------------------------------------
 

@@ -265,6 +265,8 @@ MME_REFRESH_S = 1.0
 # Marker colour per MME point: opening, bump, shutter close, consumption end.
 MME_POINT_STYLE = {'A': ('t', (46, 204, 113)), 'B': ('o', (241, 196, 15)),
                    'F': ('t1', (231, 76, 60)), 'G': ('s', (52, 152, 219))}
+# Per-cycle III/V text under each trough; matches the Growth Metrics line.
+MME_RATIO_COLOR = (241, 196, 15)
 
 COLORMAPS = [
     ('Plasma',  cv2.COLORMAP_PLASMA),
@@ -748,7 +750,8 @@ class VRHEED_App(QMainWindow):
             "selected region of the active ROI and mark them on the trace:\n"
             "  A  shutter opens        B  bump after opening\n"
             "  F  shutter closes       G  excess metal consumed\n"
-            "III/V = (G - A) / (F - A) per cycle; summary in Growth Metrics.\n"
+            "III/V = (G - A) / (F - A) per cycle, written in each trough\n"
+            "(up to 30 cycles); run average in Growth Metrics.\n"
             "Select whole cycles, each with a dead-time plateau before and after.")
         self.time_mme_cb.toggled.connect(self._on_mme_toggled)
         time_ctrl.addWidget(self.time_logy_cb)
@@ -1543,7 +1546,30 @@ class VRHEED_App(QMainWindow):
         self.osc_label = QLabel("")
         self.osc_label.setStyleSheet("color:#95a5a6;font-size:9pt;")
         self.osc_label.setWordWrap(True)
-        met_grid.addWidget(self.osc_label, 3, 0, 1, 4)
+        # MME III/V headline, next to the growth rates; shown only while
+        # "MME points" is ticked.  Details are in mme_label below.
+        self.mme_ratio_title = QLabel("III/V:")
+        self.mme_ratio_value = QLabel("---")
+        self.mme_ratio_value.setStyleSheet(
+            "color:#f1c40f;font-weight:bold;font-size:11pt;")
+        self.mme_ratio_value.setToolTip(
+            "Metal / active-N flux ratio from the MME shutter cycles in the\n"
+            "selected region: mean of (G - A) / (F - A) ± scatter between\n"
+            "cycles.  Each cycle's value is written in its trough on the plot.")
+        self.mme_cycles_title = QLabel("Cycles:")
+        self.mme_cycles_value = QLabel("---")
+        self.mme_cycles_value.setStyleSheet(
+            "color:#f1c40f;font-weight:bold;font-size:11pt;")
+        met_grid.addWidget(self.mme_ratio_title, 3, 0)
+        met_grid.addWidget(self.mme_ratio_value, 3, 1)
+        met_grid.addWidget(self.mme_cycles_title, 3, 2)
+        met_grid.addWidget(self.mme_cycles_value, 3, 3)
+        self._mme_headline = (self.mme_ratio_title, self.mme_ratio_value,
+                              self.mme_cycles_title, self.mme_cycles_value)
+        for w in self._mme_headline:
+            w.setVisible(False)
+
+        met_grid.addWidget(self.osc_label, 4, 0, 1, 4)
 
         # Third, independent growth-rate method — the only one that carries an
         # uncertainty, so it is what you quote.
@@ -1555,7 +1581,7 @@ class VRHEED_App(QMainWindow):
             "Reports the rate with its fit uncertainty, the 1/e decay time of\n"
             "the oscillation amplitude, and the thickness deposited over the\n"
             "selection.")
-        met_grid.addWidget(self.fit_label, 4, 0, 1, 4)
+        met_grid.addWidget(self.fit_label, 5, 0, 1, 4)
 
         self.mme_label = QLabel("")
         self.mme_label.setStyleSheet("color:#f1c40f;font-size:9pt;")
@@ -1568,7 +1594,7 @@ class VRHEED_App(QMainWindow):
             "the metal / active-N flux ratio while the shutter is open if no\n"
             "metal desorbs.  File > Export MME cycles writes every cycle.")
         self.mme_label.setVisible(False)
-        met_grid.addWidget(self.mme_label, 6, 0, 1, 4)
+        met_grid.addWidget(self.mme_label, 7, 0, 1, 4)
 
         # Label showing which ROI drives the metrics panel and FFT peak dot
         self.active_roi_label = QLabel("Metrics: no ROIs yet")
@@ -1579,7 +1605,7 @@ class VRHEED_App(QMainWindow):
             "Click inside a different ROI box on the camera view to switch.\n"
             "The FFT curves are drawn for ALL ROIs in their matching colors.\n"
             "The filled dot on each FFT curve marks its detected peak frequency.")
-        met_grid.addWidget(self.active_roi_label, 5, 0, 1, 4)
+        met_grid.addWidget(self.active_roi_label, 6, 0, 1, 4)
         return met_group
 
     @staticmethod
@@ -3066,6 +3092,8 @@ class VRHEED_App(QMainWindow):
 
     def _on_mme_toggled(self, on):
         self.mme_label.setVisible(on)
+        for w in self._mme_headline:
+            w.setVisible(on)
         if not on:
             self._reset_mme()
             return
@@ -3097,6 +3125,7 @@ class VRHEED_App(QMainWindow):
         self._clear_mme_markers()
         if hasattr(self, 'mme_label'):
             self.mme_label.setText("")
+            self._set_mme_headline("---", "---")
 
     def _clear_mme_markers(self):
         for plot, item in self._mme_items:
@@ -3158,6 +3187,10 @@ class VRHEED_App(QMainWindow):
         self._update_mme_label(i, res, metric)
         self._draw_mme_markers()
 
+    def _set_mme_headline(self, ratio, cycles):
+        self.mme_ratio_value.setText(ratio)
+        self.mme_cycles_value.setText(cycles)
+
     def _update_mme_label(self, i, res, metric):
         if metric not in ('mean', 'max', 'min', 'sum'):
             note = (f"MME: ROI {i} is tracking "
@@ -3165,6 +3198,8 @@ class VRHEED_App(QMainWindow):
                     f"the points below may not mean anything.  ")
         else:
             note = "MME: "
+        if not res or not res.get('cycles'):
+            self._set_mme_headline("---", "0")
         if res is None:
             self.mme_label.setText(note + "select at least one whole shutter cycle.")
             return
@@ -3191,6 +3226,12 @@ class VRHEED_App(QMainWindow):
         else:
             r = "III/V unresolved"
         rej = f", {nrej} unresolved" if nrej else ""
+        if n:
+            head = (f"{res['ratio_mean']:.3f} ± {res['ratio_std']:.3f}"
+                    if n > 1 else f"{res['ratio_mean']:.3f}")
+        else:
+            head = "unresolved"
+        self._set_mme_headline(head, f"{n}" + (f" (+{nrej} ?)" if nrej else ""))
         method = ("A from recipe" if res['method'] == 'recipe'
                   else "A detected")
         self.mme_label.setText(
@@ -3249,6 +3290,42 @@ class VRHEED_App(QMainWindow):
                         txt.setZValue(21)
                         plot.addItem(txt)
                         self._mme_items.append((plot, txt))
+            if label and plot is self.plot_time:
+                self._draw_mme_ratios(plot, cycles, pt, py, log_y)
+
+    def _draw_mme_ratios(self, plot, cycles, pt, py, log_y):
+        """Write each cycle's III/V in its trough, just above the F letter.
+
+        Below F would fall outside the auto-ranged view, and the dip is the
+        one place the trace leaves empty.  Two short lines keep it narrower
+        than a cycle.  A cycle whose ratio was rejected (too uncertain) says
+        so, so the count in Growth Metrics can be matched to the plot.
+        """
+        for c in cycles:
+            x = c['F']
+            if not np.isfinite(x):
+                continue
+            y = float(np.interp(x, pt, py))
+            if log_y:
+                if y <= 0:
+                    continue
+                y = float(np.log10(y))
+            # No ± here: with it a label is wider than a 20 s cycle on a
+            # normal-width plot.  The error is in the export.
+            r = c['ratio']
+            if np.isfinite(r):
+                s = f"III/V\n{r:.2f}"
+                color = MME_RATIO_COLOR
+            else:
+                s = "III/V\n?"
+                color = (150, 150, 150)
+            # Bottom of this two-line item just above the one-line F letter
+            # (anchored at 1.3 of its own height).
+            txt = pg.TextItem(s, color=color, anchor=(0.5, 1.75))
+            txt.setPos(float(x), y)
+            txt.setZValue(21)
+            plot.addItem(txt)
+            self._mme_items.append((plot, txt))
 
     def _export_mme(self, path=None):
         i = self._mme_roi_index()
