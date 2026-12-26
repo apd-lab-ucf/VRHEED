@@ -370,6 +370,262 @@ win.time_mme_cb.setChecked(False)
 check("MME label hidden when off", not win.mme_label.isVisible())
 check("III/V headline hidden when off", not win.mme_ratio_value.isVisible())
 
+# --- Ga desorption & substrate-temperature thermometry ----------------------
+
+def desorb_history(temps_C=(724.0, 724.0, 724.0), t_opens=15.0,
+                   flux_ga=1.05, fs=30.0, extra_bl=0.0,
+                   flux_n=0.0, flux_al=0.0):
+    """Synthetic Ga desorption trace with droplet shelf and bioscillation."""
+    opens = ([float(t_opens)] * len(temps_C)
+             if isinstance(t_opens, (int, float)) else [float(x) for x in t_opens])
+    events, cur = [], 3.0
+    for tc, top in zip(temps_C, opens):
+        r_des = va.arrhenius_rate(tc)
+        t_des = ((flux_ga + flux_al) / (flux_n + r_des) - 1.0) * top + extra_bl
+        tbl = min(5.0, 0.8 * t_des)
+        events.append((cur, cur + top, cur + top + (t_des - tbl), cur + top + t_des))
+        cur += top + t_des + 5.0
+    t = np.arange(0.0, cur + 2.0, 1.0 / fs)
+    y = np.full_like(t, 100.0)
+    for a, f, d_pt, g in events:
+        t1 = 1.5
+        m1 = (t >= a) & (t < a + t1)
+        y[m1] = 100.0 - 75.0 * (t[m1] - a) / t1
+        m23 = (t >= a + t1) & (t < d_pt)
+        y[m23] = 25.0
+        m4 = (t >= d_pt) & (t < g)
+        v = (t[m4] - d_pt) / max(g - d_pt, 1e-6)
+        y[m4] = np.where(
+            v < 0.30, 25.0 + 35.0 * (v / 0.30),
+            np.where(v < 0.50, 60.0 - 22.0 * ((v - 0.30) / 0.20),
+                     38.0 + 62.0 * ((v - 0.50) / 0.50)))
+    return t, y + np.random.default_rng(4).normal(0, 0.6, t.size)
+
+
+win._clear_rois()
+di = win._add_roi([0.40, 0.35, 0.60, 0.65], metric='mean')
+dt, dy = desorb_history()
+win.histories[di].extend(dy.tolist())
+win.times[di].extend(dt.tolist())
+win.region.setRegion([0.0, float(dt[-1])])
+
+win.desorb_flux_spin.setValue(1.05)
+win.desorb_unit_combo.setCurrentIndex(0)         # ML/s
+win.desorb_open_edit.setText("15")
+win.time_mme_cb.setChecked(True)
+win.time_desorb_cb.setChecked(True)
+check("checking Ga desorb unchecks MME overlay so labels do not collide",
+      not win.time_mme_cb.isChecked() and win.time_desorb_cb.isChecked())
+
+pump_until(app, lambda: "T_sub =" in win.desorb_label.text(), timeout=5)
+dres = win._desorb_result
+check("Ga desorb label reports T_sub", "T_sub =" in win.desorb_label.text(),
+      win.desorb_label.text())
+check("Ga desorb GUI recovers 724.0 C within 0.8 C",
+      bool(dres) and dres['n'] == 3
+      and abs(dres['headline_temp_C'] - 724.0) < 0.8,
+      f"n={dres.get('n')} T={dres.get('headline_temp_C')}")
+check("T_sub headline sits in Growth Metrics",
+      win.desorb_temp_value.isVisible()
+      and win.desorb_temp_value.text().startswith(f"{dres['headline_temp_C']:.1f}")
+      and "ML/s" in win.desorb_rate_value.text(),
+      f"{win.desorb_temp_value.text()} / {win.desorb_rate_value.text()}")
+
+win._update_plots(force=True)
+check("Ga desorb markers drawn on the time plot (incl. D for droplets)",
+      len(win._desorb_items) > 0
+      and any(isinstance(it, main.pg.TextItem) and it.toPlainText() == 'D'
+              for p, it in win._desorb_items if p is win.plot_time),
+      f"{len(win._desorb_items)} items")
+temp_labels = [it.toPlainText() for p, it in win._desorb_items
+               if p is win.plot_time and isinstance(it, main.pg.TextItem)
+               and "°C" in it.toPlainText()]
+check("each pulse's T_sub (°C) is written on the time plot",
+      len(temp_labels) == 3, str(temp_labels))
+
+# Unit switch ML/s -> nm/min gives identical temperature.
+win.ml_spin.setValue(2.593)
+win.desorb_unit_combo.setCurrentIndex(1)         # nm/min
+win.desorb_flux_spin.setValue(1.05 * 2.593 * 6.0)
+win._refresh_desorb(force=True)
+check("nm/min Ga flux unit gives identical T_sub",
+      abs(win._desorb_result['headline_temp_C'] - dres['headline_temp_C']) < 0.05,
+      f"{win._desorb_result['headline_temp_C']:.3f} vs {dres['headline_temp_C']:.3f}")
+win.desorb_unit_combo.setCurrentIndex(0)
+win.desorb_flux_spin.setValue(1.05)
+
+# dI/dt and Log Y compatibility.
+win.time_deriv_cb.setChecked(True)
+check("Ga desorb markers drawn on dI/dt panel too",
+      any(p is win.plot_deriv for p, _ in win._desorb_items))
+win.time_logy_cb.setChecked(True)
+check("Log Y re-places Ga desorb labels at once",
+      all(not isinstance(it, main.pg.TextItem) or it.pos().y() < 3
+          for p, it in win._desorb_items if p is win.plot_time))
+win.time_logy_cb.setChecked(False)
+win.time_deriv_cb.setChecked(False)
+
+# CSV export for Ga desorption.
+des_csv = os.path.join(_TMP, "ga_desorb.csv")
+win._export_desorb(des_csv)
+with open(des_csv) as f:
+    dlines = f.read().splitlines()
+drows = list(csv.reader(l for l in dlines if not l.startswith('#')))
+check("Ga desorb export has header + one row per pulse",
+      drows and drows[0][:3] == ['pulse', 'regime', 'A']
+      and len(drows) - 1 == len(dres['pulses']),
+      f"{len(drows) - 1} rows")
+check("Ga desorb export records Arrhenius calibration",
+      any(l.startswith("# arrhenius_E_a_eV: 2.832") for l in dlines))
+
+# Stepped t_open sequence in GUI ("10, 20, 30").
+dt_s, dy_s = desorb_history(temps_C=(719.0, 719.0, 719.0),
+                            t_opens=(10.0, 20.0, 30.0), flux_ga=1.00,
+                            extra_bl=6.0)
+win.histories[di].clear(); win.times[di].clear()
+win.histories[di].extend(dy_s.tolist())
+win.times[di].extend(dt_s.tolist())
+win.region.setRegion([0.0, float(dt_s[-1])])
+win.desorb_flux_spin.setValue(1.00)
+win.desorb_open_edit.setText("10, 20, 30")
+win._refresh_desorb(force=True)
+check("GUI stepped Open (s) triggers slope fit and cancels +6 s bilayer offset",
+      win._desorb_result.get('headline_method') == 'slope_fit'
+      and abs(win._desorb_result['headline_temp_C'] - 719.0) < 0.8
+      and "slope dt_des/dt_open" in win.desorb_label.text(),
+      win.desorb_label.text())
+
+# Preset switching & auto-switch to Custom when editing Arrhenius spinboxes.
+win.desorb_preset_combo.setCurrentIndex(
+    win.desorb_preset_combo.findData('brown_bilayer'))
+check("selecting brown_bilayer preset updates E_a and switches protocol to bilayer",
+      close_ea := abs(win.desorb_ea_spin.value() - 2.430) < 1e-6
+      and win.desorb_mode_combo.currentData() == 'bilayer'
+      and not win.desorb_flux_spin.isEnabled())
+win.desorb_tref_spin.setValue(715.5)
+check("editing T_ref automatically switches preset to Custom",
+      win.desorb_preset_combo.currentData() == 'custom')
+
+# Session JSON round-trip preserves version 3 and desorb block.
+des_sess = os.path.join(_TMP, "desorb_sess.json")
+win._save_session(des_sess)
+with open(des_sess) as f:
+    dpay = json.load(f)
+check("session with desorb settings stays version 3",
+      dpay.get('version') == 3 and dpay['desorb']['tref_C'] == 715.5)
+win.desorb_tref_spin.setValue(700.0)
+win.desorb_open_edit.setText("")
+win._load_session(des_sess)
+check("session round-trips Desorb tab settings",
+      abs(win.desorb_tref_spin.value() - 715.5) < 1e-6
+      and win.desorb_open_edit.text() == "10, 20, 30"
+      and win.desorb_preset_combo.currentData() == 'custom')
+
+# Two-way recipe shutter-open sync & coupled AlGaN MME <-> Ga desorb handoff.
+win.desorb_preset_combo.setCurrentIndex(
+    win.desorb_preset_combo.findData('heying_droplet'))
+win.mme_open_spin.setValue(12.5)
+check("MME Shutter open (s) syncs to Desorb Ga open (s)",
+      win.desorb_open_edit.text() == "12.5", win.desorb_open_edit.text())
+win.desorb_open_edit.setText("8.0")
+check("Desorb single Ga open (s) syncs back to MME Shutter open (s)",
+      abs(win.mme_open_spin.value() - 8.0) < 1e-6,
+      f"got {win.mme_open_spin.value()}")
+win.desorb_open_edit.setText("10, 20, 30")
+check("stepped Ga open list leaves MME single Shutter open untouched",
+      abs(win.mme_open_spin.value() - 8.0) < 1e-6,
+      f"got {win.mme_open_spin.value()}")
+
+r_al_725 = (1.50 + 0.20) / (0.50 + va.arrhenius_rate(725.0))
+dt_al, dy_al = mme_history(
+    t_open=10.0, ratio=r_al_725,
+    t_closed=(r_al_725 - 1.0) * 10.0 + 5.0, n=4)
+win.histories[di].clear(); win.times[di].clear()
+win.histories[di].extend(dy_al.tolist())
+win.times[di].extend(dt_al.tolist())
+win.region.setRegion([0.0, float(dt_al[-1])])
+win.desorb_flux_spin.setValue(1.50)
+win.desorb_flux_n_spin.setValue(0.50)
+win.desorb_flux_al_spin.setValue(0.20)
+win.desorb_open_al_spin.setValue(0.0)   # "= Ga" synchronous shutter
+win.desorb_open_edit.setText("10")
+win._refresh_desorb(force=True)
+check("GUI AlGaN MME desorb mode recovers 725.0 C, III/N = 3.40, and x_Al",
+      win.desorb_label.text().startswith("AlGaN MME desorb:")
+      and abs(win._desorb_result.get('headline_temp_C', float('nan')) - 725.0) < 0.8
+      and "III/N 3.40" in win.desorb_label.text()
+      and "x_Al =" in win.desorb_label.text(),
+      win.desorb_label.text())
+
+win._copy_desorb_temp_to_mme()
+check("→MME button copies measured T_sub into MME T spinbox",
+      abs(win.mme_tsub_spin.value()
+          - round(win._desorb_result['headline_temp_C'], 1)) < 1e-6,
+      f"got {win.mme_tsub_spin.value()}")
+
+win.time_mme_cb.setChecked(True)
+win._refresh_mme(force=True)
+check("MME points displays desorption-corrected supplied III/V and x_Al",
+      not win.time_desorb_cb.isChecked()
+      and "III/V (supplied) =" in win.mme_label.text()
+      and "Ga desorbed @" in win.mme_label.text()
+      and "x_Al =" in win.mme_label.text()
+      and abs(win._mme_result.get('ratio_true_mean', float('nan')) - 3.40) < 0.08,
+      win.mme_label.text())
+
+mme_corr_csv = os.path.join(_TMP, "mme_desorb_corr.csv")
+win._export_mme(mme_corr_csv)
+with open(mme_corr_csv) as f:
+    mc_lines = f.read().splitlines()
+mc_rows = list(csv.reader(l for l in mc_lines if not l.startswith('#')))
+check("MME export records Ga desorption correction header and ratio_true/x_al columns",
+      any(l.startswith("# mme_Phi_des_ML_per_s:") for l in mc_lines)
+      and 'ratio_true' in mc_rows[0] and 'x_al' in mc_rows[0]
+      and mc_rows[1][mc_rows[0].index('ratio_true')] != '')
+
+win.time_mme_cb.setChecked(False)
+win.time_desorb_cb.setChecked(True)
+check("desorb overlay checkbox is labelled III desorb",
+      win.time_desorb_cb.text() == "III desorb", win.time_desorb_cb.text())
+
+# Binary Al desorption ("Al polishing", Phi_Ga=0, Phi_Al>0) & >1100 C handoff.
+pal_ui = va.III_DESORB_PRESET_MAP['aln_droplet']
+win.desorb_preset_combo.setCurrentIndex(
+    win.desorb_preset_combo.findData('aln_droplet'))
+r_al_1105 = va.arrhenius_rate(1105.0, ea_eV=pal_ui['ea_eV'],
+                              tref_C=pal_ui['tref_C'], rref_mls=pal_ui['rref_mls'])
+dt_alp_ui, dy_alp_ui = mme_history(
+    t_open=10.0, ratio=0.55 / r_al_1105,
+    t_closed=(0.55 / r_al_1105 - 1.0) * 10.0 + 5.0, n=3)
+win.histories[di].clear(); win.times[di].clear()
+win.histories[di].extend(dy_alp_ui.tolist())
+win.times[di].extend(dt_alp_ui.tolist())
+win.region.setRegion([0.0, float(dt_alp_ui[-1])])
+win.desorb_flux_spin.setValue(0.0)
+win.desorb_flux_n_spin.setValue(0.0)
+win.desorb_flux_al_spin.setValue(0.55)
+win.desorb_open_edit.setText("10")
+win._refresh_desorb(force=True)
+win._copy_desorb_temp_to_mme()
+check("GUI binary Al desorption (Phi_Ga=0, Phi_Al=0.55) recovers ~1105 C & copies to MME T",
+      win.desorb_label.text().startswith("Al desorb:")
+      and abs(win._desorb_result.get('headline_temp_C', float('nan')) - 1105.0) < 1.2
+      and abs(win.mme_tsub_spin.value() - 1105.0) < 1.2,
+      win.desorb_label.text())
+
+win.desorb_preset_combo.setCurrentIndex(
+    win.desorb_preset_combo.findData('heying_droplet'))
+win.desorb_flux_spin.setValue(0.80)
+win.desorb_flux_n_spin.setValue(0.0)
+win.desorb_flux_al_spin.setValue(0.0)
+win.mme_tsub_spin.setValue(0.0)
+
+win._delete_roi(di)
+check("deleting the ROI removes Ga desorb markers", len(win._desorb_items) == 0)
+win.time_desorb_cb.setChecked(False)
+check("Ga desorb label and headline hidden when off",
+      not win.desorb_label.isVisible() and not win.desorb_temp_value.isVisible())
+
 # --- crash-proofing --------------------------------------------------------
 
 win._clear_rois()

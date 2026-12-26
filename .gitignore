@@ -2,7 +2,36 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .DS_Store
+
+# Build outputs & proprietary SDK wheels
 build/
 dist/
 *.exe
-vrheed.log
+*.app/
+*.whl
+
+# Virtual environments & local settings/logs
+.venv/
+venv/
+env/
+.env
+.env.*
+*.ini
+vrheed.log*
+
+# Local AI agent instructions, IDE configs, and internal lab notes
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.agent/
+.agents/
+.claude/
+.gemini/
+.cursor/
+.vscode/
+.idea/
+
+# Local RHEED recordings & exported data tables
+*_MME.csv
+*_GaDesorb.csv
+*_IIIDesorb.csv

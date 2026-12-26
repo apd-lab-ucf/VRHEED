@@ -1,7 +1,7 @@
 # VRHEED — Precision Analyzer
 
 Live RHEED acquisition and analysis for whatever camera is on your chamber,
-plus offline re-analysis of recorded growths.  Version 2.3.1.
+plus offline re-analysis of recorded growths.  Version 2.4.0.
 
 ```
 main.py             Qt application — display, ROIs, plots, settings, log
@@ -10,7 +10,7 @@ vrheed_cameras.py   Camera backends. One interface over FLIR, Basler, Allied
                     screen capture and a simulated source.
 vrheed_analysis.py  All physics and signal processing. No Qt, no OpenCV,
                     no camera driver, so it runs and can be tested anywhere.
-test_analysis.py    130 self-checks with known answers.  python test_analysis.py
+test_analysis.py    169 self-checks with known answers.  python test_analysis.py
 test_app_smoke.py   End-to-end GUI test in file mode, no camera needed.
                     QT_QPA_PLATFORM=offscreen python test_app_smoke.py
 test_cameras.py     Camera backends and the source chooser, no camera needed.
@@ -415,8 +415,16 @@ by the Doolittle group (ACS Appl. Mater. Interfaces 2020, 12, 37693, Fig. 3):
 
 Open time is A–F, consumption F–G, growth time A–G, dead time G to the next A.
 **III/V = (G − A) / (F − A)**. If no metal desorbs, that is the metal /
-active-N flux ratio *while the shutter is open*. The cycle-averaged ratio is
-(G − A) / (cycle period) instead.
+active-N flux ratio *while the shutter is open*. At elevated substrate
+temperatures where Ga (or Al in high-$T$ AlN MME) desorbs simultaneously with
+nitride incorporation, set active-N flux `Φ_N` and sample temperature `MME T`
+(or click `→MME` after a vacuum Ga/Al-desorption check) on the *Desorb* tab:
+*MME points* then corrects the apparent RHEED ratio to the true supplied
+group-III / active-N ratio
+**III/N = (1 + Φ_des(T) / Φ_N) · (G − A) / (F − A)** and, for ternary AlGaN
+MME (`Φ_Ga > 0` and `Φ_Al > 0`), reports the cycle-averaged Al incorporation
+fraction **x_Al = (Φ_Al · t_open,Al) / (Φ_N · (G − A))**. The cycle-averaged
+ratio is (G − A) / (cycle period) instead.
 
 **Using it.** Tick *MME points* above the time plot. Drag the selection over
 one or more whole cycles of the active ROI (tracking mean intensity), each
@@ -437,7 +445,9 @@ The Analysis tab has two settings:
 
 - *MME smooth (s)* is the Savitzky–Golay window for dI/dt and for finding the
   cycles.
-- *Shutter open (s)* takes the open time from the recipe. Then only one
+- *III open (s)* takes the Group-III (Ga or Al) shutter open time from the
+  recipe (shared two-way with *III open (s)* on the *Desorb* tab whenever a
+  single duration is entered). Then only one
   shutter edge comes from the data — whichever is sharper, A or F — and the
   other is that edge ± the open time. If both are found and disagree with
   the recipe, the cycle is flagged. At 0 (*detect*), A and F are both found
@@ -498,6 +508,80 @@ G by eye on a shoulder like Fig. 3b and you are uncertain by about as much.
 A 0.8 s open time at 30 fps comes back within 3 %; 0.4 s comes back
 unresolved.
 
+## Group-III (Ga / Al) desorption & substrate-temperature thermometry
+
+For III-nitride PAMBE and MME (GaN, AlGaN, AlN), where pulsing Ga or Al in
+vacuum (Ga surface cleaning, Al-assisted deoxidation / "Al polishing" on bulk
+AlN or sapphire) or cycling Group-III shutters during high-temperature MME
+measures the true sample surface temperature $T_{\text{sub}}$ independent of
+thermocouple contact offsets or viewport drift (Heying et al., *J. Appl. Phys.*
+88, 1855 (2000); Adelmann et al., *J. Appl. Phys.* 91, 9638 (2002); Koblmüller
+et al., *J. Appl. Phys.* 93, 9591 (2003); Brown, Koblmüller & Speck, *J. Appl.
+Phys.* 99, 074902 (2006); Cho et al., *Appl. Phys. Express* 13, 025502 (2020)).
+
+| Point | What happens |
+|---|---|
+| A | Group-III (Ga or Al) shutter opens; specular intensity drops as the ~2–2.4 ML metal bilayer forms |
+| F | Group-III shutter closes ($t_{\text{open}} = F - A$) |
+| D | excess Ga or Al droplets finish evaporating; steep bilayer recovery begins ($t_{\text{drop}} = D - F$; $D = F$ when no droplets formed) |
+| G | metal bilayer fully desorbed (or consumed); intensity returns to the upper plateau ($t_{\text{des}} = G - F$, $\tau_{\text{BL}} = G - D$) |
+
+**Three measurement modes** on the *Desorb* tab:
+
+1. **Mass balance (vacuum Ga / Al pulses or live GaN / AlN / AlGaN MME cycles)** —
+   over a complete metal-accumulation and recovery cycle `[A, G]`, group-III
+   atoms leave the liquid/adlayer reservoir via active-N incorporation
+   ($\Phi_{\text{N}}$) and thermal Group-III desorption ($\Phi_{\text{des}}$):
+   $$\Phi_{\text{des}} = \frac{\Phi_{\text{Ga}}\,t_{\text{open,III}} + \Phi_{\text{Al}}\,t_{\text{open,Al}}}{G - A} - \Phi_{\text{N}}$$
+   - **Vacuum Ga desorption** (`Φ_Ga > 0, Φ_Al = 0, Φ_N = 0`): $\Phi_{\text{des,Ga}} = \Phi_{\text{Ga}}(F - A)/(G - A)$.
+   - **Vacuum Al desorption / "Al polishing"** (`Φ_Ga = 0, Φ_Al > 0, Φ_N = 0`): $\Phi_{\text{des,Al}} = \Phi_{\text{Al}}(F - A)/(G - A)$, tracking $\mathrm{Al_2O_3 + 4Al \rightarrow 3Al_2O}$ oxide removal and high-$T$ substrate uniformity.
+   - **Live GaN, high-$T$ AlN, or AlGaN MME** (`Φ_N > 0`): extracts live $T_{\text{sub}}$, true supplied `III/N`, apparent RHEED `III/V`, and (for ternary AlGaN where Al sticks preferentially while excess Ga desorbs) $x_{\text{Al}} = (\Phi_{\text{Al}}\,t_{\text{open,Al}})/(\Phi_{\text{N}}(G - A))$. By default `Al (s) = 0` (`= III`, synchronous with `III open (s)`), or set an explicit `Al (s)` when Al closes separately from Ga.
+2. **Stepped-$t_{\text{open}}$ linear fit (automatic, Ga or Al, vacuum or live MME)** — when two or more
+   selected pulses have distinct Group-III open times (e.g. `III open (s)` set to
+   `10, 20, 30`) in the droplet / metal-rich regime, VRHEED fits
+   $t_{\text{des}} = m \cdot t_{\text{open}} + b$ by weighted least squares and
+   uses $\Phi_{\text{des}} = \Phi_{\text{step}} / (1 + m) - \Phi_{\text{N}}$ for the headline
+   $T_{\text{sub}}$, cancelling the bilayer formation ($t_1$) and slow
+   pseudomorphic-monolayer clearing ($\tau_{\text{BL}}$) offsets automatically.
+   If $t_{\text{des}}$ stops growing with $t_{\text{open}}$ ($m \le 0$), the
+   summary flags sub-droplet steady-state saturation.
+3. **Bilayer clearing time ($\tau_{\text{BL}} = G - D$, vacuum, no incident flux needed)** —
+   computes $\Phi_{\text{des}} = \Theta_{\text{BL}} / (G - D)$ ($\Theta_{\text{BL}} = 2.40\text{ ML}$
+   for Ga on GaN(0001), $1.10\text{ ML}$ on N-polar GaN($000\bar{1}$), or
+   $\sim 2.00\text{ ML}$ for Al on AlN(0001)) for daily saturated-bilayer checks.
+
+**Arrhenius presets and one-click chamber calibration.** Desorption rates map
+to $T_{\text{sub}}$ (°C) via an anchored Arrhenius law:
+$\Phi_{\text{des}}(T) = \Phi_{\text{ref}} \exp[-(E_a / k_B)(1/T - 1/T_{\text{ref}})]$,
+with analytic $1\sigma$ temperature uncertainty
+$\sigma_T = (k_B T^2 / E_a)(\sigma_{\Phi} / \Phi)$. Built-in presets cover both
+**Ga** — Heying/Speck GaN(0001) Ga droplet boundary ($E_a = 2.832\text{ eV}$,
+$\Phi_{\text{ref}}(720\ ^\circ\text{C}) = 0.5989\text{ ML/s} = 9.32\text{ nm/min}$),
+Brown/Speck 1.0 ML Ga adlayer ($E_a = 2.430\text{ eV}$) and 2.4 ML Ga bilayer
+time ($\tau_{\text{BL}} = 71\text{ s}$ at $681\ ^\circ\text{C}$), and liquid-Ga
+Hertz–Knudsen evaporation — and **Al** — Cho/Cornell bulk-AlN(0001) Al droplet
+boundary ($E_a = 3.810\text{ eV}$, $\Phi_{\text{ref}}(1095\ ^\circ\text{C}) = 0.1894\text{ ML/s} = 2.83\text{ nm/min}$)
+and liquid-Al Hertz–Knudsen evaporation ($E_a = 3.103\text{ eV}$,
+$\Phi_{\text{ref}}(850\ ^\circ\text{C}) = 0.1575\text{ ML/s}$), plus *Cal T_ref…*
+to anchor $(T_{\text{ref}}, \Phi_{\text{ref}})$ directly to a pyrometer, Al-melt,
+or band-edge reference on your chamber.
+
+**Using it.** Tick *III desorb* above the time plot (mutually exclusive with
+*MME points* so trough labels never collide) and select one or more complete
+pulses with an upper plateau before `A` and after `G`. In the droplet or
+metal-rich MME regime, always enter the recipe *III open (s)* (shared with MME
+*III open (s)* on the *Analysis* tab) because RHEED alone has no separate
+shutter-state channel and a flat droplet floor hides `F` until droplets clear
+at `D`. Click *→MME* to copy the measured $T_{\text{sub}}$ into `MME T` so
+switching back to *MME points* automatically corrects `III/N` for thermal Ga or
+Al desorption during growth. The secondary 1.0 ML adsorption and desorption
+"bioscillation" dips are merged automatically so a pulse is never split, and
+`G` is fitted after any 0.5 ML bioscillation dip. *Growth Metrics* displays
+headline `T_sub (°C)` and `Φ_des`, each pulse's temperature is written in its
+trough on the plot, and *File ▸ Export III desorption…* writes every pulse with
+$1\sigma$ errors, species, coupled MME `III/N` / $x_{\text{Al}}$ columns, and any
+stepped-$t_{\text{open}}$ regression summary.
+
 ## Display
 
 Colormap selection, fixed-vs-auto contrast with a *Grab* button, and N-frame
@@ -529,8 +613,8 @@ electron wavelength, screen geometry, lattice calibration, colormap and
 contrast settings.
 
 Saved ROI files (v3) store each ROI's tracked metric and tracking mode, the
-lattice calibration, the analysis band and history length, and the Simulate
-tab. v1 and v2 files still load.
+lattice calibration, the analysis band and history length, the Simulate tab,
+and the Desorb tab calibration. v1 and v2 files still load.
 
 ## Verifying
 
@@ -554,7 +638,11 @@ noise, drift, a flat trough, and traces shaped like Fig. 3 of the MME paper
 noise, a broad shoulder, 5 s open, III/V 1.5 and 10 fps. It checks that the
 answer does not depend on the smoothing, and that a trace with no dead time,
 a 0.4 s open time or a mid-cycle selection gives no number rather than a
-wrong one.
+wrong one. It likewise verifies the Ga desorption and Arrhenius thermometry
+pipeline against Heying/Speck and Brown/Speck literature benchmarks, synthetic
+droplet + 1.0 ML bioscillation pulses, stepped-$t_{\text{open}}$ slope
+regression cancelling a slow bilayer tail, multi-pulse temperature ramps, and
+intrinsic bilayer clearing-time thermometry.
 
 `test_app_smoke.py` builds a synthetic video whose spot oscillates at exactly
 0.30 Hz, replays it through the real GUI at 10× with no camera and no display,

@@ -597,6 +597,407 @@ check("MME on a flat trace returns nothing",
 check("MME on too-short input returns nothing",
       va.mme_cycles([0, 1, 2], [1, 2, 3]) == {})
 
+
+# --- Ga desorption & Arrhenius substrate-temperature thermometry -----------
+
+# Arrhenius round-trip and literature benchmarks (Heying 2000 & Brown 2006).
+for tc_test in (660.0, 681.0, 700.0, 720.0, 745.0, 770.0):
+    r_test = va.arrhenius_rate(tc_test)
+    tc_back = va.arrhenius_temp_C(r_test)
+    check(f"Arrhenius rate <-> T round-trips at {tc_test:.0f} C",
+          close(tc_back, tc_test, 1e-9), f"got {tc_back:.6f} C")
+
+# Brown 2006 thesis pp. 21-24 benchmark points off the Heying/Speck droplet
+# boundary (2.2e15 nm/min * exp(-2.832 eV / k_B T)):
+#   678 C -> 2.2 nm/min,  681 C -> 2.43 nm/min (at GaN c/2 = 2.593 A).
+f_678_nm = va.arrhenius_rate(678.0) * va.GAN_ML_A * 6.0
+f_681_nm = va.arrhenius_rate(681.0) * va.GAN_ML_A * 6.0
+check("Heying/Speck preset gives ~2.2 nm/min at 678 C (Brown Fig. 2-2)",
+      abs(f_678_nm - 2.20) < 0.06, f"got {f_678_nm:.3f} nm/min")
+check("Heying/Speck preset gives ~2.43 nm/min at 681 C (Brown Fig. 2-3)",
+      abs(f_681_nm - 2.43) < 0.05, f"got {f_681_nm:.3f} nm/min")
+
+# Brown, Koblmuller & Speck JAP 99, 074902 (2006) 1.0 ML boundary:
+# 4.36e11 ML/s * exp(-2.430 eV / k_B T).
+p_b1 = va.GA_DESORB_PRESET_MAP['brown_1ml']
+r_b700 = va.arrhenius_rate(700.0, ea_eV=p_b1['ea_eV'],
+                           tref_C=p_b1['tref_C'], rref_mls=p_b1['rref_mls'])
+r_b700_lit = 4.36e11 * np.exp(-2.430 / (va.KB_EV_PER_K * (700.0 + 273.15)))
+check("Brown 1.0 ML preset matches 4.36e11 * exp(-2.43 eV / kT) at 700 C",
+      close(r_b700, r_b700_lit, 2e-3), f"got {r_b700:.5f} vs {r_b700_lit:.5f}")
+
+# Analytic temperature error propagation vs finite difference.
+r0 = va.arrhenius_rate(725.0)
+dr = 0.03 * r0
+tc0, terr0 = va.arrhenius_temp_with_err(r0, dr)
+fd_err = 0.5 * abs(va.arrhenius_temp_C(r0 + dr) - va.arrhenius_temp_C(r0 - dr))
+check("Arrhenius 1-sigma T error matches finite difference (<1%)",
+      close(terr0, fd_err, 1e-2) and terr0 < 1.2,
+      f"analytic {terr0:.4f} C vs fd {fd_err:.4f} C")
+
+# Chamber calibration helper.
+cal_direct = va.calibrate_arrhenius_ref(660.0, 0.1234)
+check("direct T_ref calibration anchors exact temperature",
+      cal_direct == (660.0, 0.1234)
+      and close(va.arrhenius_temp_C(0.1234, tref_C=cal_direct[0],
+                                    rref_mls=cal_direct[1]), 660.0, 1e-9))
+cal_proj = va.calibrate_arrhenius_ref(705.0, 0.410, ea_eV=2.832,
+                                      target_tref_C=720.0)
+check("projected T_ref calibration round-trips calibration point",
+      cal_proj is not None
+      and close(va.arrhenius_temp_C(0.410, ea_eV=2.832,
+                                    tref_C=cal_proj[0], rref_mls=cal_proj[1]),
+                705.0, 1e-9))
+check("bad Arrhenius inputs return NaN, not exceptions",
+      not np.isfinite(va.arrhenius_rate(-500.0))
+      and not np.isfinite(va.arrhenius_temp_C(-1.0))
+      and va.calibrate_arrhenius_ref(700.0, 0.0) is None)
+
+# Shutter open-time parser.
+check("parse_open_times handles empty / detect / single / stepped",
+      va.parse_open_times("") is None
+      and va.parse_open_times("detect") is None
+      and va.parse_open_times(0) is None
+      and va.parse_open_times("20") == 20.0
+      and va.parse_open_times("10, 20, 30") == [10.0, 20.0, 30.0])
+try:
+    va.parse_open_times("10, -5")
+    check("parse_open_times rejects negative stepped time", False)
+except ValueError:
+    check("parse_open_times rejects negative stepped time", True)
+
+
+def ga_desorb_trace(temps_C=(725.0, 725.0, 725.0, 725.0),
+                    t_opens=15.0, flux_ga_mls=1.05, t_dead=6.0,
+                    tau_bl_s=5.0, tau_extra_s=0.0, biosc=True, sag=0.0,
+                    fs=30.0, noise=0.008, t_lead=4.0, seed=7,
+                    ea_eV=2.832, tref_C=720.0, rref_mls=0.5989,
+                    flux_n_mls=0.0):
+    """Synthetic vacuum or active-N Ga adsorption/desorption RHEED trace (Yu
+    Fig. 2.9 & Brown Fig. 2-5a): bare plateau -> A drop with 1.0 ML adsorption
+    bounce -> droplet floor [-> F sag turnaround] -> D droplet depletion ->
+    bilayer recovery with optional 1.0 ML bioscillation dip -> G bare plateau.
+    """
+    n_p = len(temps_C)
+    opens = ([float(t_opens)] * n_p
+             if isinstance(t_opens, (int, float)) else [float(v) for v in t_opens])
+    events = []
+    cur = float(t_lead)
+    for tc, top in zip(temps_C, opens):
+        r_des = va.arrhenius_rate(tc, ea_eV=ea_eV, tref_C=tref_C, rref_mls=rref_mls)
+        r_sink = float(flux_n_mls) + r_des
+        t_des = (flux_ga_mls / r_sink - 1.0) * top + tau_extra_s
+        tbl = min(float(tau_bl_s), 0.85 * t_des)
+        tdrop = max(0.0, t_des - tbl)
+        a = cur
+        f = a + top
+        d_pt = f + tdrop
+        g = f + t_des
+        events.append((a, f, d_pt, g, r_des, tc))
+        cur = g + t_dead
+
+    t = np.arange(0.0, cur + 2.0, 1.0 / fs)
+    y = np.ones_like(t)
+    hi, fl = 1.0, 0.20
+    for a, f, d_pt, g, _rd, _tc in events:
+        top = f - a
+        t1 = min(1.8, 0.45 * top)
+        # Stage 1 (A -> A + t1): bilayer adsorption with a 1.0 ML hump.
+        m1 = (t >= a) & (t < a + t1)
+        u = (t[m1] - a) / max(t1, 1e-6)
+        ad_osc = 0.16 * np.sin(2.0 * np.pi * u) * np.exp(-1.5 * u) if biosc else 0.0
+        y[m1] = hi - (hi - fl) * u - ad_osc
+        # Stage 2 (A + t1 -> F): droplet accumulation floor (optional sag).
+        m2 = (t >= a + t1) & (t < f)
+        if np.any(m2):
+            u2 = (t[m2] - (a + t1)) / max(top - t1, 1e-6)
+            y[m2] = fl - sag * u2
+        # Stage 3 (F -> D): droplet evaporation shelf.
+        if d_pt > f + 1e-6:
+            m3 = (t >= f) & (t < d_pt)
+            u3 = (t[m3] - f) / (d_pt - f)
+            y[m3] = (fl - sag) + sag * u3
+        # Stage 4 (D -> G): 2.4 ML bilayer desorption with optional 1.0 ML
+        # bioscillation peak (0.32 of tau_BL) and 0.5 ML dip (0.52 of tau_BL),
+        # followed by a straight PM-monolayer rise into the bare plateau G.
+        m4 = (t >= d_pt) & (t < g)
+        if np.any(m4):
+            v = (t[m4] - d_pt) / max(g - d_pt, 1e-6)
+            if biosc:
+                # Piecewise smooth bioscillation: rise to 0.58 at v=0.30, dip
+                # to 0.34 at v=0.50, then linear climb 0.34 -> 1.00 at v=1.0.
+                y4 = np.where(
+                    v < 0.30, fl + (0.58 - fl) * (v / 0.30),
+                    np.where(v < 0.50,
+                             0.58 - (0.58 - 0.34) * ((v - 0.30) / 0.20),
+                             0.34 + (hi - 0.34) * ((v - 0.50) / 0.50)))
+            else:
+                y4 = fl + (hi - fl) * v
+            y[m4] = y4
+
+    y = y + np.random.default_rng(seed).normal(0.0, noise * (hi - fl), y.size)
+    return t, y, events
+
+
+# 1. Repeated droplet pulses with bioscillations and recipe open time.
+td1, yd1, ev1 = ga_desorb_trace(temps_C=[724.0] * 4, t_opens=15.0,
+                                flux_ga_mls=1.05, biosc=True, noise=0.01)
+rd1 = va.ga_desorption_pulses(td1, yd1, flux_ga_mls=1.05, open_s=15.0)
+check("Ga desorb (bioscillation + droplets, recipe open): 4 pulses, no split",
+      bool(rd1) and rd1['n'] == 4 and len(rd1['pulses']) == 4,
+      f"n={rd1.get('n')} len={len(rd1.get('pulses', []))}")
+check("Ga desorb recovers T_sub = 724.0 C within 0.8 C",
+      bool(rd1) and abs(rd1['headline_temp_C'] - 724.0) < 0.8,
+      f"got {rd1.get('headline_temp_C', float('nan')):.2f} C")
+p0 = rd1['pulses'][0]
+a_t, f_t, d_t, g_t, r_true, _ = ev1[0]
+check("Ga desorb locates A, F, D, G within 0.18 s of truth",
+      abs(p0['A'] - a_t) < 0.12 and abs(p0['F'] - f_t) < 0.12
+      and abs(p0['D'] - d_t) < 0.18 and abs(p0['G'] - g_t) < 0.15,
+      f"dA={p0['A'] - a_t:+.3f} dF={p0['F'] - f_t:+.3f} "
+      f"dD={p0['D'] - d_t:+.3f} dG={p0['G'] - g_t:+.3f}")
+check("Ga desorb classifies pulse as droplet regime with t_drop > 0",
+      p0['regime'] == 'droplet' and p0['t_drop'] > 2.0 and p0['t_bilayer'] > 2.0,
+      f"regime={p0['regime']} drop={p0['t_drop']:.2f}s BL={p0['t_bilayer']:.2f}s")
+check("Ga desorb carries finite 1-sigma T_sub uncertainty (< 2 C)",
+      np.isfinite(p0['temp_err_C']) and 0.0 < p0['temp_err_C'] < 2.0,
+      f"±{p0['temp_err_C']:.3f} C")
+
+# Smoothing invariance across 0.15 - 0.90 s.
+t_sm = [va.ga_desorption_pulses(td1, yd1, flux_ga_mls=1.05, open_s=15.0,
+                                smooth_s=sm)['headline_temp_C']
+        for sm in (0.15, 0.30, 0.60, 0.90)]
+check("Ga desorb T_sub invariant across smoothing 0.15-0.90 s (< 0.4 C)",
+      np.all(np.isfinite(t_sm)) and np.ptp(t_sm) < 0.4,
+      str(np.round(t_sm, 2)))
+
+# Noise 2.5% test.
+td_n, yd_n, _ = ga_desorb_trace(temps_C=[724.0] * 5, t_opens=15.0,
+                                flux_ga_mls=1.05, biosc=True, noise=0.025, seed=11)
+rd_n = va.ga_desorption_pulses(td_n, yd_n, flux_ga_mls=1.05, open_s=15.0)
+check("Ga desorb survives 2.5% noise within 1.2 C",
+      bool(rd_n) and rd_n['n'] >= 4 and abs(rd_n['headline_temp_C'] - 724.0) < 1.2,
+      f"n={rd_n.get('n')} T={rd_n.get('headline_temp_C', float('nan')):.2f} C")
+
+# 2. Stepped-t_open calibration (10, 20, 30 s) with a slow +7.0 s PM-bilayer
+# tail: naive whole-pulse mass balance is biased low by ~5 C, whereas the
+# automatic dt_des/dt_open slope fit cancels the tail and recovers 718.0 C!
+td_st, yd_st, _ = ga_desorb_trace(
+    temps_C=[718.0, 718.0, 718.0], t_opens=[10.0, 20.0, 30.0],
+    flux_ga_mls=1.00, tau_bl_s=10.0, tau_extra_s=7.0, biosc=True, noise=0.008)
+rd_st = va.ga_desorption_pulses(
+    td_st, yd_st, flux_ga_mls=1.00, open_s="10, 20, 30")
+check("Stepped t_open triggers automatic slope_fit headline",
+      bool(rd_st) and rd_st['headline_method'] == 'slope_fit'
+      and rd_st['slope_fit'] is not None and rd_st['slope_fit']['r2'] > 0.995,
+      f"method={rd_st.get('headline_method')} "
+      f"R2={rd_st.get('slope_fit', {}).get('r2')}")
+check("Stepped t_open slope fit cancels +7 s bilayer tail (within 0.8 C of 718 C)",
+      bool(rd_st) and abs(rd_st['headline_temp_C'] - 718.0) < 0.8
+      and abs(rd_st['temp_mean_C'] - 718.0) > 2.5,
+      f"slope T={rd_st.get('headline_temp_C', float('nan')):.2f} C vs "
+      f"uncorrected pulse mean {rd_st.get('temp_mean_C', float('nan')):.2f} C")
+
+# 3. Temperature-step tracking across pulses (712 -> 724 -> 736 C, Yu Fig. 2.14).
+want_ts = [712.0, 724.0, 736.0]
+td_ts, yd_ts, _ = ga_desorb_trace(
+    temps_C=want_ts, t_opens=16.0, flux_ga_mls=1.35, biosc=True, noise=0.008)
+rd_ts = va.ga_desorption_pulses(td_ts, yd_ts, flux_ga_mls=1.35, open_s=16.0)
+got_ts = [p['temp_C'] for p in rd_ts.get('pulses', [])]
+check("Per-pulse T_sub tracks a 712 -> 724 -> 736 C temperature ramp (< 1 C each)",
+      len(got_ts) == 3 and all(abs(g - w) < 1.0 for g, w in zip(got_ts, want_ts)),
+      str(np.round(got_ts, 2)))
+
+# 4. Intrinsic 2.4 ML bilayer clearing-time mode (no Phi_Ga needed, open_s=None).
+pb = va.GA_DESORB_PRESET_MAP['brown_bilayer']
+tau_true_728 = pb['theta_ml'] / va.arrhenius_rate(
+    728.0, ea_eV=pb['ea_eV'], tref_C=pb['tref_C'], rref_mls=pb['rref_mls'])
+# Build a trace whose bilayer clearing stage D -> G has exact duration tau_true_728.
+td_bl, yd_bl, _ = ga_desorb_trace(
+    temps_C=[724.0, 724.0, 724.0], t_opens=14.0, flux_ga_mls=1.05,
+    tau_bl_s=tau_true_728, tau_extra_s=18.0, biosc=True, noise=0.008)
+rd_bl = va.ga_desorption_pulses(
+    td_bl, yd_bl, flux_ga_mls=None, open_s=None, mode='bilayer',
+    theta_bl_ml=pb['theta_ml'], ea_eV=pb['ea_eV'],
+    tref_C=pb['tref_C'], rref_mls=pb['rref_mls'])
+check("Bilayer clearing-time mode recovers 728.0 C without Phi_Ga or open_s",
+      bool(rd_bl) and rd_bl['n'] == 3
+      and abs(rd_bl['headline_temp_C'] - 728.0) < 1.0,
+      f"T={rd_bl.get('headline_temp_C', float('nan')):.2f} C "
+      f"(tau_BL={rd_bl.get('t_bilayer_mean', float('nan')):.2f}s vs {tau_true_728:.2f}s)")
+
+# 5. Sagging droplet trough in detect mode (open_s=None, Yu Fig. 2.9 sag).
+td_sg, yd_sg, ev_sg = ga_desorb_trace(
+    temps_C=[722.0, 722.0, 722.0], t_opens=16.0, flux_ga_mls=1.00,
+    tau_bl_s=4.5, biosc=False, sag=0.10, noise=0.005)
+rd_sg = va.ga_desorption_pulses(td_sg, yd_sg, flux_ga_mls=1.00, open_s=None)
+check("Sagging droplet floor in detect mode separates F from D and recovers 722 C",
+      bool(rd_sg) and rd_sg['n'] == 3
+      and all(p['regime'] == 'droplet' for p in rd_sg['pulses'])
+      and abs(rd_sg['headline_temp_C'] - 722.0) < 1.5,
+      f"T={rd_sg.get('headline_temp_C', float('nan')):.2f} C "
+      f"open={rd_sg.get('t_open_mean', float('nan')):.2f}s")
+
+# 6. Failure modes must yield n=0 / NaN, never a guessed temperature.
+rd_bad_open = va.ga_desorption_pulses(td1, yd1, flux_ga_mls=1.05, open_s=45.0)
+check("Ga desorb rejects a recipe open time longer than the pulse",
+      bool(rd_bad_open) and rd_bad_open['n'] == 0,
+      f"n={rd_bad_open.get('n')}")
+rd_no_flux = va.ga_desorption_pulses(td1, yd1, flux_ga_mls=0.0, open_s=15.0)
+check("III desorb in flux mode with zero Ga & Al flux reports unresolved, not a number",
+      bool(rd_no_flux) and rd_no_flux['n'] == 0
+      and 'Ga or Al flux' in rd_no_flux['pulses'][0]['note'])
+cut_mask = (td1 > ev1[0][0] + 3.0) & (td1 < ev1[0][3] - 2.0)
+rd_cut = va.ga_desorption_pulses(td1[cut_mask], yd1[cut_mask],
+                                 flux_ga_mls=1.05, open_s=15.0)
+check("Ga desorb selection cut mid-pulse yields no complete pulse",
+      not rd_cut or rd_cut['n'] == 0)
+
+# 7. Unified MME III/N + Ga/Al shutter-coupled desorption thermometry.
+#    During live GaN MME (active-N plasma ON, Phi_N = 0.50 ML/s), excess Ga is
+#    consumed by both GaN incorporation (Phi_N) and thermal Ga desorption
+#    (Phi_des(T)).  With A -> B N-displacement bump from mme_trace:
+r_des_725 = va.arrhenius_rate(725.0)
+ratio_app_gan = 1.80 / (0.50 + r_des_725)
+tm_gan, ym_gan, _ = mme_trace(
+    t_open=10.0, ratio=ratio_app_gan,
+    t_closed=(ratio_app_gan - 1.0) * 10.0 + 5.0,
+    n_cycles=5, noise=0.006, seed=19)
+rd_mme_gan = va.ga_desorption_pulses(
+    tm_gan, ym_gan, flux_ga_mls=1.80, flux_n_mls=0.50, open_s=10.0)
+check("Live GaN MME thermometry recovers T_sub = 725.0 C within 0.8 C",
+      bool(rd_mme_gan) and rd_mme_gan['n'] == 5
+      and abs(rd_mme_gan['headline_temp_C'] - 725.0) < 0.8,
+      f"n={rd_mme_gan.get('n')} T={rd_mme_gan.get('headline_temp_C', float('nan')):.2f} C")
+check("Live GaN MME reports both true supplied III/N (3.60) and apparent III/V",
+      bool(rd_mme_gan)
+      and close(rd_mme_gan['iiiv_true_mean'], 3.60, 1e-4)
+      and abs(rd_mme_gan['iiiv_apparent_mean'] - ratio_app_gan) < 0.02
+      and abs(rd_mme_gan['desorbed_frac_mean']
+              - r_des_725 / (0.50 + r_des_725)) < 0.02,
+      f"true={rd_mme_gan.get('iiiv_true_mean'):.3f} "
+      f"app={rd_mme_gan.get('iiiv_apparent_mean'):.3f} "
+      f"des_frac={rd_mme_gan.get('desorbed_frac_mean'):.3f}")
+
+# Live AlGaN MME: Al incorporates 1:1 with active N (negligible Al desorption)
+# while excess Ga desorbs.  Test synchronous (open_al_s=None) and asynchronous
+# (open_al_s=6.0 s while Ga opens for 10.0 s) shutter recipes.
+r_des_726 = va.arrhenius_rate(726.0)
+ratio_app_al_sync = (1.50 + 0.20) / (0.50 + r_des_726)
+tm_als, ym_als, _ = mme_trace(
+    t_open=10.0, ratio=ratio_app_al_sync,
+    t_closed=(ratio_app_al_sync - 1.0) * 10.0 + 5.0,
+    n_cycles=4, noise=0.006, seed=23)
+rd_al_sync = va.ga_desorption_pulses(
+    tm_als, ym_als, flux_ga_mls=1.50, flux_al_mls=0.20,
+    flux_n_mls=0.50, open_s=10.0, open_al_s=None)
+x_al_want_sync = 0.20 / (0.50 * ratio_app_al_sync)
+check("Live AlGaN MME (sync Al=Ga shutter) recovers 726.0 C and x_Al",
+      bool(rd_al_sync) and rd_al_sync['n'] == 4
+      and abs(rd_al_sync['headline_temp_C'] - 726.0) < 0.8
+      and abs(rd_al_sync['x_al_mean'] - x_al_want_sync) < 0.008,
+      f"T={rd_al_sync.get('headline_temp_C', float('nan')):.2f} C "
+      f"x_Al={rd_al_sync.get('x_al_mean', float('nan')):.4f} vs {x_al_want_sync:.4f}")
+
+m_iii_async = 1.50 * 10.0 + 0.20 * 6.0
+t_grow_async = m_iii_async / (0.50 + r_des_726)
+ratio_app_al_async = t_grow_async / 10.0
+tm_ala, ym_ala, _ = mme_trace(
+    t_open=10.0, ratio=ratio_app_al_async,
+    t_closed=(ratio_app_al_async - 1.0) * 10.0 + 5.0,
+    n_cycles=4, noise=0.006, seed=29)
+rd_al_async = va.ga_desorption_pulses(
+    tm_ala, ym_ala, flux_ga_mls=1.50, flux_al_mls=0.20,
+    flux_n_mls=0.50, open_s=10.0, open_al_s=6.0)
+x_al_want_async = (0.20 * 6.0) / (0.50 * t_grow_async)
+check("Live AlGaN MME (async Al=6 s, Ga=10 s) recovers 726.0 C, III/N & x_Al",
+      bool(rd_al_async) and rd_al_async['n'] == 4
+      and abs(rd_al_async['headline_temp_C'] - 726.0) < 0.8
+      and close(rd_al_async['iiiv_true_mean'], m_iii_async / (0.50 * 10.0), 1e-4)
+      and abs(rd_al_async['x_al_mean'] - x_al_want_async) < 0.008,
+      f"T={rd_al_async.get('headline_temp_C', float('nan')):.2f} C "
+      f"III/N={rd_al_async.get('iiiv_true_mean', float('nan')):.3f} "
+      f"x_Al={rd_al_async.get('x_al_mean', float('nan')):.4f}")
+
+# Stepped-t_open live MME cycles cancel a slow +6.0 s bilayer clearing offset.
+td_mst, yd_mst, _ = ga_desorb_trace(
+    temps_C=[722.0, 722.0, 722.0], t_opens=[10.0, 20.0, 30.0],
+    flux_ga_mls=1.70, flux_n_mls=0.45, tau_bl_s=9.0, tau_extra_s=6.0,
+    biosc=True, noise=0.008, seed=31)
+rd_mst = va.ga_desorption_pulses(
+    td_mst, yd_mst, flux_ga_mls=1.70, flux_n_mls=0.45, open_s="10, 20, 30")
+check("Stepped-t_open live MME slope_fit cancels +6 s tail (722.0 C within 0.8 C)",
+      bool(rd_mst) and rd_mst['headline_method'] == 'slope_fit'
+      and abs(rd_mst['headline_temp_C'] - 722.0) < 0.8,
+      f"method={rd_mst.get('headline_method')} "
+      f"T={rd_mst.get('headline_temp_C', float('nan')):.2f} C")
+
+# Desorption-corrected mme_cycles: ratio_true = (1 + Phi_des / Phi_N) * ratio.
+tm_c, ym_c, _ = mme_trace(t_open=10.0, ratio=1.6, t_closed=11.0,
+                          n_cycles=5, noise=0.006, seed=37)
+rc_corr = va.mme_cycles(tm_c, ym_c, open_s=10.0, flux_n_mls=0.50,
+                        flux_des_mls=0.25, flux_al_mls=0.15, open_al_s=8.0)
+check("mme_cycles applies Ga desorption factor (1 + Phi_des/Phi_N) and x_Al",
+      bool(rc_corr) and rc_corr['n'] == 5
+      and close(rc_corr['ratio_true_mean'], 1.50 * rc_corr['ratio_mean'], 1e-6)
+      and close(rc_corr['desorbed_frac'], 0.25 / 0.75, 1e-6)
+      and close(rc_corr['x_al_mean'],
+                (0.15 * 8.0) / (0.50 * 10.0 * rc_corr['ratio_mean']), 2e-3),
+      f"ratio={rc_corr.get('ratio_mean'):.4f} "
+      f"true={rc_corr.get('ratio_true_mean'):.4f} "
+      f"x_Al={rc_corr.get('x_al_mean'):.4f}")
+
+# Low-temperature MME where gross consumption <= Phi_N yields n=0 / NaN.
+rd_lowt = va.ga_desorption_pulses(
+    tm_c, ym_c, flux_ga_mls=0.70, flux_n_mls=0.50, open_s=10.0)
+check("Low-T MME with no net III desorption reports unresolved, not a bogus T_sub",
+      bool(rd_lowt) and rd_lowt['n'] == 0
+      and not np.isfinite(rd_lowt['headline_temp_C'])
+      and 'no net group-III desorption' in rd_lowt['pulses'][0]['note'],
+      str(rd_lowt.get('pulses', [{}])[0].get('note')))
+
+# 8. Binary Al desorption ("Al polishing" on AlN/sapphire, Phi_Ga=0, Phi_Al>0)
+#    and high-temperature AlN MME (Cho/Lee/Page Cornell AlN(0001) preset).
+pal = va.III_DESORB_PRESET_MAP['aln_droplet']
+check("Cho/Cornell AlN(0001) preset gives 2.83 nm/min at 1095 C",
+      close(va.arrhenius_rate(1095.0, ea_eV=pal['ea_eV'], tref_C=pal['tref_C'],
+                              rref_mls=pal['rref_mls']) * va.ALN_ML_A * 6.0,
+            2.83, 1e-4))
+td_alp, yd_alp, _ = ga_desorb_trace(
+    temps_C=[1108.0, 1108.0, 1108.0], t_opens=[10.0, 18.0, 26.0],
+    flux_ga_mls=0.45, tau_bl_s=8.0, tau_extra_s=5.0, biosc=False, noise=0.008,
+    seed=41, ea_eV=pal['ea_eV'], tref_C=pal['tref_C'], rref_mls=pal['rref_mls'])
+rd_alp = va.iii_desorption_pulses(
+    td_alp, yd_alp, flux_ga_mls=0.0, flux_al_mls=0.45,
+    open_s="10, 18, 26", ea_eV=pal['ea_eV'], tref_C=pal['tref_C'],
+    rref_mls=pal['rref_mls'])
+check("Vacuum Al polishing pulses (Phi_Ga=0, Phi_Al>0, stepped III open) recover 1108 C",
+      bool(rd_alp) and rd_alp['species'] == 'Al'
+      and rd_alp['headline_method'] == 'slope_fit'
+      and abs(rd_alp['headline_temp_C'] - 1108.0) < 1.0,
+      f"species={rd_alp.get('species')} method={rd_alp.get('headline_method')} "
+      f"T={rd_alp.get('headline_temp_C', float('nan')):.2f} C")
+
+r_al_1110 = va.arrhenius_rate(1110.0, ea_eV=pal['ea_eV'],
+                              tref_C=pal['tref_C'], rref_mls=pal['rref_mls'])
+ratio_app_aln = 0.85 / (0.45 + r_al_1110)
+tm_aln, ym_aln, _ = mme_trace(
+    t_open=10.0, ratio=ratio_app_aln,
+    t_closed=(ratio_app_aln - 1.0) * 10.0 + 5.0,
+    n_cycles=4, noise=0.006, seed=43)
+rd_aln = va.iii_desorption_pulses(
+    tm_aln, ym_aln, flux_ga_mls=0.0, flux_al_mls=0.85, flux_n_mls=0.45,
+    open_s=10.0, ea_eV=pal['ea_eV'], tref_C=pal['tref_C'],
+    rref_mls=pal['rref_mls'])
+check("High-T binary AlN MME recovers 1110 C, Al/N = 1.889, and omits ternary x_Al",
+      bool(rd_aln) and rd_aln['n'] == 4 and rd_aln['species'] == 'Al'
+      and abs(rd_aln['headline_temp_C'] - 1110.0) < 1.0
+      and close(rd_aln['iiiv_true_mean'], 0.85 / 0.45, 1e-4)
+      and not np.isfinite(rd_aln['x_al_mean']),
+      f"T={rd_aln.get('headline_temp_C', float('nan')):.2f} C "
+      f"Al/N={rd_aln.get('iiiv_true_mean', float('nan')):.3f} "
+      f"x_Al={rd_aln.get('x_al_mean')}")
+
 # ---------------------------------------------------------------------------
 
 

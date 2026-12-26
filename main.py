@@ -31,7 +31,7 @@ import traceback
 from datetime import datetime
 from collections import deque
 
-__version__ = "2.3.1"
+__version__ = "2.4.0"
 
 
 def _installed_backends():
@@ -185,7 +185,7 @@ try:
         QSlider, QPushButton, QRadioButton, QButtonGroup,
         QFileDialog, QMessageBox, QSizePolicy, QDoubleSpinBox,
         QCheckBox, QComboBox, QTabWidget, QSpinBox, QStatusBar, QAction,
-        QDialog, QDialogButtonBox, QInputDialog,
+        QDialog, QDialogButtonBox, QInputDialog, QLineEdit,
     )
     from PyQt5.QtCore import Qt, QTimer, QSize, pyqtSignal, QSettings, QByteArray
     from PyQt5.QtGui import QImage, QPixmap, QIcon, QGuiApplication
@@ -267,6 +267,13 @@ MME_POINT_STYLE = {'A': ('t', (46, 204, 113)), 'B': ('o', (241, 196, 15)),
                    'F': ('t1', (231, 76, 60)), 'G': ('s', (52, 152, 219))}
 # Per-cycle III/V text under each trough; matches the Growth Metrics line.
 MME_RATIO_COLOR = (241, 196, 15)
+
+# Ga desorption & substrate-temperature thermometry refresh and marker styles:
+# A (Ga open), F (Ga close), D (droplet depletion -> bilayer onset), G (bare).
+DESORB_REFRESH_S = 1.0
+DESORB_POINT_STYLE = {'A': ('t', (46, 204, 113)), 'F': ('t1', (231, 76, 60)),
+                      'D': ('d', (230, 126, 34)), 'G': ('s', (52, 152, 219))}
+DESORB_TEMP_COLOR = (26, 188, 156)
 
 COLORMAPS = [
     ('Plasma',  cv2.COLORMAP_PLASMA),
@@ -538,6 +545,20 @@ class VRHEED_App(QMainWindow):
         self._mme_timer.setInterval(300)
         self._mme_timer.timeout.connect(lambda: self._refresh_mme(force=True))
 
+        # Ga desorption & Arrhenius T_sub thermometry (active ROI only).
+        self._desorb_result    = {}
+        self._desorb_key       = None
+        self._desorb_last_time = 0.0
+        self._desorb_items     = []
+        self._desorb_plotted   = None
+        self._updating_preset  = False
+        self._syncing_open     = False
+        self._desorb_timer = QTimer(self)
+        self._desorb_timer.setSingleShot(True)
+        self._desorb_timer.setInterval(300)
+        self._desorb_timer.timeout.connect(
+            lambda: self._refresh_desorb(force=True))
+
         self._lattice_K   = None    # calibration constant (A * px)
         self._a_ref       = None    # reference lattice constant for strain
         self._last_spacing_px = float('nan')
@@ -684,11 +705,12 @@ class VRHEED_App(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.setStyleSheet(
             "QTabWidget::pane{border:1px solid #7f8c8d;border-radius:4px;}"
-            "QTabBar::tab{background:#34495e;color:white;padding:4px 8px;}"
+            "QTabBar::tab{background:#34495e;color:white;padding:4px 6px;}"
             "QTabBar::tab:selected{background:#1abc9c;color:#2c3e50;font-weight:bold;}")
         self.tabs.addTab(self._build_camera_tab(),   "Camera")
         self.tabs.addTab(self._build_display_tab(),  "Display")
         self.tabs.addTab(self._build_analysis_tab(), "Analysis")
+        self.tabs.addTab(self._build_desorb_tab(),   "Desorb")
         self.tabs.addTab(self._build_lattice_tab(),  "Lattice")
         self.tabs.addTab(self._build_sim_tab(),      "Simulate")
         self.tabs.setMinimumHeight(230)
@@ -754,6 +776,17 @@ class VRHEED_App(QMainWindow):
             "(up to 30 cycles); run average in Growth Metrics.\n"
             "Select whole cycles, each with a dead-time plateau before and after.")
         self.time_mme_cb.toggled.connect(self._on_mme_toggled)
+        self.time_desorb_cb = QCheckBox("III desorb")
+        self.time_desorb_cb.setToolTip(
+            "Track Group-III (Ga or Al) adsorption/desorption pulses in vacuum\n"
+            "(Ga desorption, Al-assisted oxide cleaning / 'Al polishing') or\n"
+            "during live GaN / AlN / AlGaN MME cycles to measure T_sub (°C):\n"
+            "  A  III shutter opens    F  III shutter closes\n"
+            "  D  droplets depleted    G  bare surface / plateau recovered\n"
+            "Supports unified group-III mass balance (single, repeated, or\n"
+            "stepped III open slope fit) and intrinsic bilayer time (τ_BL).\n"
+            "Configure fluxes, III open (s), and Arrhenius preset on Desorb.")
+        self.time_desorb_cb.toggled.connect(self._on_desorb_toggled)
         time_ctrl.addWidget(self.time_logy_cb)
         time_ctrl.addWidget(self.time_norm_cb)
         time_ctrl.addWidget(self.time_bg_cb)
@@ -769,6 +802,7 @@ class VRHEED_App(QMainWindow):
             "growth-rate numbers in Growth Metrics are still computed.")
         time_ctrl2.addWidget(self.time_deriv_cb)
         time_ctrl2.addWidget(self.time_mme_cb)
+        time_ctrl2.addWidget(self.time_desorb_cb)
         time_ctrl2.addWidget(self.show_fft_cb)
         time_ctrl2.addStretch()
 
@@ -804,6 +838,8 @@ class VRHEED_App(QMainWindow):
         # were and stretch the autorange.
         self.time_logy_cb.toggled.connect(
             lambda _v: self._draw_mme_markers() if self.time_mme_cb.isChecked() else None)
+        self.time_logy_cb.toggled.connect(
+            lambda _v: self._draw_desorb_markers() if self.time_desorb_cb.isChecked() else None)
         # Draggable region selector (replaces matplotlib SpanSelector)
         self.region = pg.LinearRegionItem(
             brush=pg.mkBrush(26, 188, 156, 40),
@@ -970,6 +1006,10 @@ class VRHEED_App(QMainWindow):
         act(m, "Export &MME cycles…", self._export_mme, None,
             "Write the A/B/F/G times and III/V ratio of every MME shutter "
             "cycle in the selected region of the active ROI")
+        act(m, "Export &III desorption…", self._export_desorb, None,
+            "Write the A/F/D/G times, Group-III (Ga/Al) desorption flux, and "
+            "inferred substrate temperature T_sub (°C) of every pulse in the "
+            "selected region")
         m.addSeparator()
         act(m, "Save ROIs…", self._save_session)
         act(m, "Load ROIs…", self._load_session)
@@ -1354,14 +1394,15 @@ class VRHEED_App(QMainWindow):
         self.mme_smooth_spin.valueChanged.connect(self._on_mme_param_changed)
         g.addWidget(self.mme_smooth_spin, 5, 1)
 
-        g.addWidget(QLabel("Shutter open (s):"), 5, 2, alignment=Qt.AlignRight)
+        g.addWidget(QLabel("III open (s):"), 5, 2, alignment=Qt.AlignRight)
         self.mme_open_spin = QDoubleSpinBox()
         self.mme_open_spin.setRange(0.0, 600.0); self.mme_open_spin.setValue(0.0)
         self.mme_open_spin.setSingleStep(0.1); self.mme_open_spin.setDecimals(2)
         self.mme_open_spin.setFixedWidth(75)
         self.mme_open_spin.setSpecialValueText("detect")
         self.mme_open_spin.setToolTip(
-            "Ga shutter open time from the growth recipe.\n"
+            "Group-III (Ga or Al) shutter open time from the growth recipe,\n"
+            "synced two-way with III open (s) on the Desorb tab.\n"
             "'detect' (0): A and F are both found in the trace.\n"
             "A value: only the sharper shutter edge (A or F) comes from the\n"
             "data, the other is that edge \u00b1 the open time. Use it when you\n"
@@ -1376,6 +1417,263 @@ class VRHEED_App(QMainWindow):
 
         g.setColumnStretch(1, 1)
         g.setRowStretch(7, 1)
+        return page
+
+    def _build_desorb_tab(self):
+        """Group-III (Ga / Al) desorption & coupled MME III/N thermometry tab."""
+        page = QWidget()
+        g = QGridLayout(page)
+        g.setSpacing(2)
+        g.setContentsMargins(6, 4, 6, 4)
+
+        g.addWidget(QLabel("Protocol:"), 0, 0, alignment=Qt.AlignRight)
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(4)
+        self.desorb_mode_combo = QComboBox()
+        self.desorb_mode_combo.addItem(
+            "Mass balance (vacuum or live MME)", "flux")
+        self.desorb_mode_combo.addItem(
+            "Bilayer time (τ_BL = G − D, vacuum)", "bilayer")
+        self.desorb_mode_combo.setToolTip(
+            "Mass balance — unified Group-III conservation over [A, G]:\n"
+            "  Φ_des = (Φ_Ga·t_III + Φ_Al·t_Al) / (G − A) − Φ_N\n"
+            "  • Φ_N = 0: vacuum Ga or Al desorption pulses (e.g. Ga cleaning,\n"
+            "    Al-assisted cleaning / 'Al polishing', or stepped III open)\n"
+            "  • Φ_N > 0: live GaN, AlN, or AlGaN MME cycles (plasma ON)\n\n"
+            "Bilayer clearing time — vacuum Φ_des = Θ_BL / (G − D) without flux.")
+        self.desorb_mode_combo.currentIndexChanged.connect(
+            self._on_desorb_mode_changed)
+        top_row.addWidget(self.desorb_mode_combo, 1)
+
+        self.desorb_unit_combo = QComboBox()
+        self.desorb_unit_combo.addItem("ML/s", "mls")
+        self.desorb_unit_combo.addItem("nm/min", "nmmin")
+        self.desorb_unit_combo.setFixedWidth(72)
+        self.desorb_unit_combo.setToolTip(
+            "Flux units for Φ_Ga, Φ_N and Φ_Al (converted via ML (Å) on Analysis).")
+        self.desorb_unit_combo.currentIndexChanged.connect(
+            self._on_desorb_unit_changed)
+        top_row.addWidget(self.desorb_unit_combo)
+        g.addLayout(top_row, 0, 1, 1, 3)
+
+        g.addWidget(QLabel("Φ_Ga:"), 1, 0, alignment=Qt.AlignRight)
+        flux_row = QHBoxLayout()
+        flux_row.setContentsMargins(0, 0, 0, 0)
+        flux_row.setSpacing(3)
+        self.desorb_flux_spin = QDoubleSpinBox()
+        self.desorb_flux_spin.setRange(0.0, 200.0)
+        self.desorb_flux_spin.setDecimals(3)
+        self.desorb_flux_spin.setSingleStep(0.05)
+        self.desorb_flux_spin.setValue(0.800)
+        self.desorb_flux_spin.setKeyboardTracking(False)
+        self.desorb_flux_spin.setToolTip(
+            "Incident Ga flux while the III (Ga) shutter is open\n"
+            "(set 0 for binary Al desorption / Al polishing / AlN MME).")
+        self.desorb_flux_spin.valueChanged.connect(
+            self._on_coupled_flux_changed)
+        flux_row.addWidget(self.desorb_flux_spin, 1)
+
+        self.btn_desorb_from_fft = QPushButton("FFT")
+        self.btn_desorb_from_fft.setFixedWidth(38)
+        self.btn_desorb_from_fft.setToolTip(
+            "Copy the active ROI's measured RHEED oscillation rate into Φ_Ga\n"
+            "(or into Φ_Al when Φ_Ga = 0 and an Al preset / Φ_Al is active).")
+        self.btn_desorb_from_fft.clicked.connect(self._fill_desorb_flux_from_fft)
+        flux_row.addWidget(self.btn_desorb_from_fft)
+
+        flux_row.addWidget(QLabel("Φ_N:"))
+        self.desorb_flux_n_spin = QDoubleSpinBox()
+        self.desorb_flux_n_spin.setRange(0.0, 200.0)
+        self.desorb_flux_n_spin.setDecimals(3)
+        self.desorb_flux_n_spin.setSingleStep(0.05)
+        self.desorb_flux_n_spin.setValue(0.0)
+        self.desorb_flux_n_spin.setSpecialValueText("vac")
+        self.desorb_flux_n_spin.setKeyboardTracking(False)
+        self.desorb_flux_n_spin.setToolTip(
+            "Active-N incorporation flux during MME cycles:\n"
+            "  • 0 ('vac'): vacuum Ga or Al desorption (N plasma off / closed)\n"
+            "  • > 0: live GaN / AlN / AlGaN MME growth (also used by MME\n"
+            "    points when MME T below is set to correct III/N for desorption).")
+        self.desorb_flux_n_spin.valueChanged.connect(
+            self._on_coupled_flux_changed)
+        flux_row.addWidget(self.desorb_flux_n_spin, 1)
+
+        flux_row.addWidget(QLabel("Φ_Al:"))
+        self.desorb_flux_al_spin = QDoubleSpinBox()
+        self.desorb_flux_al_spin.setRange(0.0, 200.0)
+        self.desorb_flux_al_spin.setDecimals(3)
+        self.desorb_flux_al_spin.setSingleStep(0.05)
+        self.desorb_flux_al_spin.setValue(0.0)
+        self.desorb_flux_al_spin.setSpecialValueText("0")
+        self.desorb_flux_al_spin.setKeyboardTracking(False)
+        self.desorb_flux_al_spin.setToolTip(
+            "Incident Al flux:\n"
+            "  • With Φ_Ga = 0: binary Al vacuum desorption ('Al polishing')\n"
+            "    or high-temperature AlN MME\n"
+            "  • With Φ_Ga > 0: ternary AlGaN MME (Al sticks preferentially\n"
+            "    while excess Ga desorbs, giving x_Al = Φ_Al·t_Al/(Φ_N·(G−A))).")
+        self.desorb_flux_al_spin.valueChanged.connect(
+            self._on_coupled_flux_changed)
+        flux_row.addWidget(self.desorb_flux_al_spin, 1)
+        g.addLayout(flux_row, 1, 1, 1, 3)
+
+        g.addWidget(QLabel("III open (s):"), 2, 0, alignment=Qt.AlignRight)
+        open_row = QHBoxLayout()
+        open_row.setContentsMargins(0, 0, 0, 0)
+        open_row.setSpacing(3)
+        self.desorb_open_edit = QLineEdit()
+        self.desorb_open_edit.setPlaceholderText("detect (e.g. 10 or 10,20,30)")
+        self.desorb_open_edit.setToolTip(
+            "Recipe Group-III (Ga or Al) shutter open time(s), shared two-way\n"
+            "with III open (s) on the Analysis tab when a single duration is set:\n"
+            "  • Blank or 0: detect shutter close from the trace\n"
+            "  • Single value (e.g. 10): fixed open time for every cycle\n"
+            "  • Comma list (e.g. 10, 20, 30): stepped open times -> slope fit.\n"
+            "Always supply the recipe open time when metal droplets form: RHEED\n"
+            "alone cannot see shutter close F on a flat droplet floor.")
+        self.desorb_open_edit.textChanged.connect(self._on_desorb_open_changed)
+        open_row.addWidget(self.desorb_open_edit, 1)
+
+        open_row.addWidget(QLabel("Al (s):"))
+        self.desorb_open_al_spin = QDoubleSpinBox()
+        self.desorb_open_al_spin.setRange(0.0, 600.0)
+        self.desorb_open_al_spin.setDecimals(2)
+        self.desorb_open_al_spin.setSingleStep(0.5)
+        self.desorb_open_al_spin.setValue(0.0)
+        self.desorb_open_al_spin.setFixedWidth(60)
+        self.desorb_open_al_spin.setSpecialValueText("= III")
+        self.desorb_open_al_spin.setKeyboardTracking(False)
+        self.desorb_open_al_spin.setToolTip(
+            "Optional separate Al shutter open time (s) for asynchronous AlGaN MME:\n"
+            "  • 0 ('= III'): Al uses III open (s) (standard for Al desorption,\n"
+            "    AlN MME, and synchronous AlGaN MME)\n"
+            "  • > 0: explicit Al open duration when Al closes separately from Ga.")
+        self.desorb_open_al_spin.valueChanged.connect(
+            self._on_coupled_flux_changed)
+        open_row.addWidget(self.desorb_open_al_spin)
+
+        open_row.addWidget(QLabel("Sm:"))
+        self.desorb_smooth_spin = QDoubleSpinBox()
+        self.desorb_smooth_spin.setRange(0.03, 10.0)
+        self.desorb_smooth_spin.setDecimals(2)
+        self.desorb_smooth_spin.setSingleStep(0.05)
+        self.desorb_smooth_spin.setValue(0.30)
+        self.desorb_smooth_spin.setFixedWidth(56)
+        self.desorb_smooth_spin.setKeyboardTracking(False)
+        self.desorb_smooth_spin.setToolTip(
+            "Savitzky-Golay smoothing window (s) used only to find pulse windows.")
+        self.desorb_smooth_spin.valueChanged.connect(
+            self._on_desorb_param_changed)
+        open_row.addWidget(self.desorb_smooth_spin)
+        g.addLayout(open_row, 2, 1, 1, 3)
+
+        g.addWidget(QLabel("Arrhenius:"), 3, 0, alignment=Qt.AlignRight)
+        self.desorb_preset_combo = QComboBox()
+        for preset in va.GA_DESORB_PRESETS:
+            self.desorb_preset_combo.addItem(preset['label'], preset['key'])
+        self.desorb_preset_combo.setToolTip(
+            "Literature Ga / Al nitride & Langmuir Arrhenius calibrations, or Custom:\n"
+            "  Φ_des(T) = Φ_ref · exp(−(E_a / k_B) · (1/T − 1/T_ref))\n"
+            "Editing E_a, T_ref or Φ_ref switches automatically to Custom.")
+        self.desorb_preset_combo.currentIndexChanged.connect(
+            self._on_desorb_preset_changed)
+        g.addWidget(self.desorb_preset_combo, 3, 1, 1, 3)
+
+        g.addWidget(QLabel("E_a (eV):"), 4, 0, alignment=Qt.AlignRight)
+        arr_row = QHBoxLayout()
+        arr_row.setContentsMargins(0, 0, 0, 0)
+        arr_row.setSpacing(3)
+        self.desorb_ea_spin = QDoubleSpinBox()
+        self.desorb_ea_spin.setRange(0.20, 8.00)
+        self.desorb_ea_spin.setDecimals(3)
+        self.desorb_ea_spin.setSingleStep(0.01)
+        self.desorb_ea_spin.setValue(2.832)
+        self.desorb_ea_spin.setKeyboardTracking(False)
+        self.desorb_ea_spin.setToolTip(
+            "Desorption activation energy E_a in eV (2.832 eV Heying/Speck\n"
+            "GaN(0001) Ga droplet; 3.810 eV Cho/Cornell AlN(0001) Al droplet).")
+        self.desorb_ea_spin.valueChanged.connect(self._on_desorb_arrh_edited)
+        arr_row.addWidget(self.desorb_ea_spin, 1)
+
+        arr_row.addWidget(QLabel("T_ref:"))
+        self.desorb_tref_spin = QDoubleSpinBox()
+        self.desorb_tref_spin.setRange(200.0, 1800.0)
+        self.desorb_tref_spin.setDecimals(1)
+        self.desorb_tref_spin.setSingleStep(5.0)
+        self.desorb_tref_spin.setValue(720.0)
+        self.desorb_tref_spin.setKeyboardTracking(False)
+        self.desorb_tref_spin.setToolTip(
+            "Reference substrate temperature (°C) at which Φ_ref is defined.")
+        self.desorb_tref_spin.valueChanged.connect(self._on_desorb_arrh_edited)
+        arr_row.addWidget(self.desorb_tref_spin, 1)
+
+        arr_row.addWidget(QLabel("MME T:"))
+        self.mme_tsub_spin = QDoubleSpinBox()
+        self.mme_tsub_spin.setRange(0.0, 1800.0)
+        self.mme_tsub_spin.setDecimals(1)
+        self.mme_tsub_spin.setSingleStep(5.0)
+        self.mme_tsub_spin.setValue(0.0)
+        self.mme_tsub_spin.setSpecialValueText("off")
+        self.mme_tsub_spin.setKeyboardTracking(False)
+        self.mme_tsub_spin.setToolTip(
+            "Sample temperature (°C) used by 'MME points' to correct apparent\n"
+            "III/V = (G − A)/(F − A) for Group-III (Ga or Al) desorption when Φ_N > 0:\n"
+            "  III/N_true = (1 + Φ_des(T)/Φ_N) · (G − A)/(F − A)\n"
+            "Set 0 ('off') for low-temperature MME with negligible desorption,\n"
+            "or click '→MME' below after a vacuum Ga/Al-desorption check.")
+        self.mme_tsub_spin.valueChanged.connect(self._on_coupled_flux_changed)
+        arr_row.addWidget(self.mme_tsub_spin, 1)
+        g.addLayout(arr_row, 4, 1, 1, 3)
+
+        g.addWidget(QLabel("Φ_ref:"), 5, 0, alignment=Qt.AlignRight)
+        cal_row = QHBoxLayout()
+        cal_row.setContentsMargins(0, 0, 0, 0)
+        cal_row.setSpacing(3)
+        self.desorb_rref_spin = QDoubleSpinBox()
+        self.desorb_rref_spin.setRange(0.0001, 1000.0)
+        self.desorb_rref_spin.setDecimals(4)
+        self.desorb_rref_spin.setSingleStep(0.01)
+        self.desorb_rref_spin.setValue(0.5989)
+        self.desorb_rref_spin.setKeyboardTracking(False)
+        self.desorb_rref_spin.setToolTip(
+            "Desorption rate (ML/s) at T_ref.")
+        self.desorb_rref_spin.valueChanged.connect(self._on_desorb_arrh_edited)
+        cal_row.addWidget(self.desorb_rref_spin, 1)
+
+        cal_row.addWidget(QLabel("Θ_BL:"))
+        self.desorb_theta_spin = QDoubleSpinBox()
+        self.desorb_theta_spin.setRange(0.20, 10.0)
+        self.desorb_theta_spin.setDecimals(2)
+        self.desorb_theta_spin.setSingleStep(0.10)
+        self.desorb_theta_spin.setValue(2.40)
+        self.desorb_theta_spin.setFixedWidth(54)
+        self.desorb_theta_spin.setKeyboardTracking(False)
+        self.desorb_theta_spin.setToolTip(
+            "Saturated Ga adlayer coverage (ML) for Bilayer clearing-time\n"
+            "mode: 2.40 ML on Ga-polar GaN(0001), 1.10 ML on N-polar GaN(000-1).")
+        self.desorb_theta_spin.valueChanged.connect(self._on_desorb_param_changed)
+        cal_row.addWidget(self.desorb_theta_spin)
+
+        btn_to_mme = QPushButton("→MME")
+        btn_to_mme.setFixedWidth(48)
+        btn_to_mme.setToolTip(
+            "Copy the currently measured Ga-desorption T_sub (°C) into MME T\n"
+            "so 'MME points' corrects III/N for Ga desorption at this T_sub.")
+        btn_to_mme.clicked.connect(self._copy_desorb_temp_to_mme)
+        cal_row.addWidget(btn_to_mme)
+
+        btn_cal = QPushButton("Cal T_ref…")
+        btn_cal.setStyleSheet("background:#16a085;color:white;")
+        btn_cal.setToolTip(
+            "Anchor (T_ref, Φ_ref) to the desorption rate measured right now\n"
+            "in the selected region at a known true surface temperature.")
+        btn_cal.clicked.connect(self._calibrate_desorb_tref)
+        cal_row.addWidget(btn_cal)
+        g.addLayout(cal_row, 5, 1, 1, 3)
+
+        g.setColumnStretch(1, 1)
+        g.setRowStretch(6, 1)
         return page
 
     def _build_lattice_tab(self):
@@ -1595,6 +1893,43 @@ class VRHEED_App(QMainWindow):
             "metal desorbs.  File > Export MME cycles writes every cycle.")
         self.mme_label.setVisible(False)
         met_grid.addWidget(self.mme_label, 7, 0, 1, 4)
+
+        # Ga desorption & substrate temperature headline + detail line; shown
+        # only while "Ga desorb" is ticked.
+        self.desorb_temp_title = QLabel("T_sub (°C):")
+        self.desorb_temp_value = QLabel("---")
+        self.desorb_temp_value.setStyleSheet(
+            "color:#1abc9c;font-weight:bold;font-size:11pt;")
+        self.desorb_temp_value.setToolTip(
+            "Inferred true sample surface temperature (°C) from the Ga\n"
+            "desorption rate in the selected region via the Desorb tab's\n"
+            "Arrhenius calibration.  Uses the dt_des/dt_open slope fit\n"
+            "automatically when stepped shutter open times are selected.")
+        self.desorb_rate_title = QLabel("Φ_des:")
+        self.desorb_rate_value = QLabel("---")
+        self.desorb_rate_value.setStyleSheet(
+            "color:#f1c40f;font-weight:bold;font-size:11pt;")
+        self.desorb_rate_value.setToolTip(
+            "Measured Ga desorption rate in ML/s (hover or see line below for\n"
+            "nm/min and per-stage droplet / bilayer durations).")
+        met_grid.addWidget(self.desorb_temp_title, 8, 0)
+        met_grid.addWidget(self.desorb_temp_value, 8, 1)
+        met_grid.addWidget(self.desorb_rate_title, 8, 2)
+        met_grid.addWidget(self.desorb_rate_value, 8, 3)
+        self._desorb_headline = (self.desorb_temp_title, self.desorb_temp_value,
+                                 self.desorb_rate_title, self.desorb_rate_value)
+        for w in self._desorb_headline:
+            w.setVisible(False)
+
+        self.desorb_label = QLabel("")
+        self.desorb_label.setStyleSheet("color:#1abc9c;font-size:9pt;")
+        self.desorb_label.setWordWrap(True)
+        self.desorb_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.desorb_label.setToolTip(
+            "Ga desorption pulse summary for the selected region.\n"
+            "File ▸ Export Ga desorption writes every pulse with 1σ uncertainties.")
+        self.desorb_label.setVisible(False)
+        met_grid.addWidget(self.desorb_label, 9, 0, 1, 4)
 
         # Label showing which ROI drives the metrics panel and FFT peak dot
         self.active_roi_label = QLabel("Metrics: no ROIs yet")
@@ -2876,13 +3211,16 @@ class VRHEED_App(QMainWindow):
                 self.time_curves[i].setData(x=t_sec, y=plot_data)
             if i == self._mme_roi_index():
                 self._mme_plotted = (t_sec, plot_data)
+                self._desorb_plotted = (t_sec, plot_data)
 
             if self.time_deriv_cb.isChecked():
                 # Smoothed dI/dt of the raw values, recomputed with the
                 # spectra (not per frame) and whenever this ROI has none yet.
                 if do_fft or i not in self._deriv_cache:
-                    sd = va.smooth_derivative(t_sec, data,
-                                              self.mme_smooth_spin.value())
+                    win_s = (self.desorb_smooth_spin.value()
+                             if self.time_desorb_cb.isChecked()
+                             else self.mme_smooth_spin.value())
+                    sd = va.smooth_derivative(t_sec, data, win_s)
                     self._deriv_cache[i] = ((sd[0], sd[2]) if sd is not None
                                             else (t_sec[:0], data[:0]))
                 dt_, dd_ = self._deriv_cache[i]
@@ -2955,6 +3293,11 @@ class VRHEED_App(QMainWindow):
             # normalized trace without re-creating items every frame.
             if do_fft:
                 self._draw_mme_markers()
+
+        if self.time_desorb_cb.isChecked():
+            self._refresh_desorb()
+            if do_fft:
+                self._draw_desorb_markers()
 
         # Extend the x range only when data reaches 90% of the right edge, and
         # extend it by a large factor so the rescale is rare — a small nudge
@@ -3050,6 +3393,7 @@ class VRHEED_App(QMainWindow):
         self.selected_range = (lo, hi)
         self.deriv_region.setRegion((lo, hi))
         self._schedule_mme()
+        self._schedule_desorb()
         if self.histories:
             self._update_plots(force=True)
 
@@ -3089,8 +3433,12 @@ class VRHEED_App(QMainWindow):
             self.plot_deriv.enableAutoRange(axis='y')
             if self.time_mme_cb.isChecked():
                 self._draw_mme_markers()
+            if self.time_desorb_cb.isChecked():
+                self._draw_desorb_markers()
 
     def _on_mme_toggled(self, on):
+        if on and self.time_desorb_cb.isChecked():
+            self.time_desorb_cb.setChecked(False)
         self.mme_label.setVisible(on)
         for w in self._mme_headline:
             w.setVisible(on)
@@ -3100,10 +3448,21 @@ class VRHEED_App(QMainWindow):
         self._schedule_mme()
 
     def _on_mme_param_changed(self, *_):
+        # Two-way sync: keep Ga open (s) on the Desorb tab aligned with MME's
+        # recipe Shutter open (s) whenever a single duration is set.
+        if (not self._syncing_open and not self._updating_preset
+                and hasattr(self, 'desorb_open_edit')):
+            self._syncing_open = True
+            try:
+                v = self.mme_open_spin.value()
+                self.desorb_open_edit.setText("" if v <= 0.0 else f"{v:g}")
+            finally:
+                self._syncing_open = False
         # dI/dt uses the same window, so redraw it too.
         self._deriv_cache = {}
         self._fft_dirty = True
         self._schedule_mme()
+        self._schedule_desorb()
 
     def _schedule_mme(self):
         """Recompute shortly after the selection/settings stop changing.
@@ -3151,16 +3510,46 @@ class VRHEED_App(QMainWindow):
             t, v = t[a:b], v[a:b]
         return (t, v) if t.size >= 16 else None
 
+    def _mme_desorb_context(self):
+        """Optional (flux_n_mls, flux_des_mls, flux_al_mls, open_al_s, flux_ga_mls)."""
+        fga = self._desorb_flux_mls()
+        fn = self._to_mls(self.desorb_flux_n_spin.value())
+        fal = self._to_mls(self.desorb_flux_al_spin.value())
+        oal = self.desorb_open_al_spin.value()
+        tsub = self.mme_tsub_spin.value()
+        fn_arg = fn if fn > 0.0 else None
+        fal_arg = fal if fal > 0.0 else None
+        oal_arg = oal if oal > 0.0 else None
+        fdes_arg = None
+        if fn_arg is not None and tsub > 0.0:
+            fd = va.arrhenius_rate(
+                tsub, ea_eV=self.desorb_ea_spin.value(),
+                tref_C=self.desorb_tref_spin.value(),
+                rref_mls=self.desorb_rref_spin.value())
+            if np.isfinite(fd) and fd >= 0.0:
+                fdes_arg = fd
+        return fn_arg, fdes_arg, fal_arg, oal_arg, fga
+
     def _mme_params(self):
         op = self.mme_open_spin.value()
-        return self.mme_smooth_spin.value(), (op if op > 0 else None)
+        fn, fd, fal, oal, fga = self._mme_desorb_context()
+        return (self.mme_smooth_spin.value(), (op if op > 0 else None),
+                round(fn or 0.0, 8),
+                round(fd, 8) if fd is not None else None,
+                round(fal or 0.0, 8),
+                round(oal or 0.0, 6),
+                round(fga or 0.0, 8))
 
     def _compute_mme(self, i):
         sel = self._mme_selection(i)
         if sel is None:
             return None
-        smooth, op = self._mme_params()
-        return va.mme_cycles(sel[0], sel[1], smooth_s=smooth, open_s=op)
+        smooth, op, *_ = self._mme_params()
+        fn, fd, fal, oal, fga = self._mme_desorb_context()
+        return va.mme_cycles(sel[0], sel[1], smooth_s=smooth, open_s=op,
+                             flux_n_mls=fn, flux_des_mls=fd,
+                             flux_al_mls=fal, open_al_s=oal,
+                             flux_ga_mls=fga)
 
     def _refresh_mme(self, force=False):
         if not self.time_mme_cb.isChecked():
@@ -3220,17 +3609,31 @@ class VRHEED_App(QMainWindow):
                     else f"{v.mean():.2f} s")
 
         n, nrej = res['n'], res['n_rejected']
-        if n:
+        has_corr = np.isfinite(res.get('ratio_true_mean', float('nan')))
+        if n and has_corr:
+            rt_m = res['ratio_true_mean']
+            rt_s = res['ratio_true_std']
+            head = f"{rt_m:.3f} ± {rt_s:.3f}" if n > 1 else f"{rt_m:.3f}"
+            df_pct = 100.0 * res.get('desorbed_frac', 0.0)
+            fga_on = self._desorb_flux_mls() > 0.0
+            fal_on = self._to_mls(self.desorb_flux_al_spin.value()) > 0.0
+            sp_mme = ("Al" if (fal_on and not fga_on)
+                      else "Ga" if fga_on else "III")
+            r = (f"III/V (supplied) = {head} "
+                 f"(apparent {res['ratio_mean']:.3f}, "
+                 f"{df_pct:.0f}% {sp_mme} desorbed @ "
+                 f"{self.mme_tsub_spin.value():.1f} °C)")
+        elif n:
             r = (f"III/V = {res['ratio_mean']:.3f} ± {res['ratio_std']:.3f}"
                  if n > 1 else f"III/V = {res['ratio_mean']:.3f}")
-        else:
-            r = "III/V unresolved"
-        rej = f", {nrej} unresolved" if nrej else ""
-        if n:
             head = (f"{res['ratio_mean']:.3f} ± {res['ratio_std']:.3f}"
                     if n > 1 else f"{res['ratio_mean']:.3f}")
         else:
+            r = "III/V unresolved"
             head = "unresolved"
+        if np.isfinite(res.get('x_al_mean', float('nan'))):
+            r += f" · x_Al = {res['x_al_mean']:.3f}"
+        rej = f", {nrej} unresolved" if nrej else ""
         self._set_mme_headline(head, f"{n}" + (f" (+{nrej} ?)" if nrej else ""))
         method = ("A from recipe" if res['method'] == 'recipe'
                   else "A detected")
@@ -3312,7 +3715,8 @@ class VRHEED_App(QMainWindow):
                 y = float(np.log10(y))
             # No ± here: with it a label is wider than a 20 s cycle on a
             # normal-width plot.  The error is in the export.
-            r = c['ratio']
+            rt = c.get('ratio_true', float('nan'))
+            r = rt if np.isfinite(rt) else c['ratio']
             if np.isfinite(r):
                 s = f"III/V\n{r:.2f}"
                 color = MME_RATIO_COLOR
@@ -3347,10 +3751,11 @@ class VRHEED_App(QMainWindow):
             if not path:
                 return
         self._remember_dir(path)
-        smooth, op = self._mme_params()
+        smooth, op, *_ = self._mme_params()
         lo, hi = self.selected_range
         cols = ['A', 'A_err', 'B', 'F', 'F_err', 'G', 'G_err', 't_open',
-                't_cons', 't_growth', 't_dead', 'ratio', 'ratio_err', 'P', 'I_F']
+                't_open_al', 't_cons', 't_growth', 't_dead', 'ratio',
+                'ratio_err', 'ratio_true', 'ratio_true_err', 'x_al', 'P', 'I_F']
         with open(path, 'w', newline='') as f:
             f.write("# VRHEED MME shutter-cycle export\n")
             for key, val in self._collect_metadata():
@@ -3360,12 +3765,23 @@ class VRHEED_App(QMainWindow):
                     else "# selection_s: whole trace\n")
             f.write(f"# smoothing_s (effective): {res['smooth_s']:.4f}\n")
             f.write(f"# A: {'recipe, open time ' + format(op, 'g') + ' s' if op else 'detected'}\n")
+            if np.isfinite(res.get('flux_des_mls', float('nan'))):
+                f.write(f"# mme_T_sub_C: {self.mme_tsub_spin.value():.2f}\n")
+                f.write(f"# mme_Phi_N_ML_per_s: {res['flux_n_mls']:.5f}\n")
+                f.write(f"# mme_Phi_des_ML_per_s: {res['flux_des_mls']:.5f}\n")
+                f.write(f"# mme_desorbed_fraction: {res['desorbed_frac']:.4f}\n")
             f.write("# Times in seconds on the ROI timeline; *_err are 1-sigma\n"
-                    "# from the hinge fits.  ratio = (G - A) / (F - A) = III/V.\n"
+                    "# from the hinge fits.  ratio = (G - A) / (F - A) is the\n"
+                    "# apparent RHEED III/V; ratio_true corrects for Ga desorption.\n"
                     "# P plateau and I_F trough levels are in the ROI's units.\n")
             f.write(f"# summary: n={res['n']} unresolved={res['n_rejected']} "
                     f"ratio_mean={res['ratio_mean']:.5g} "
-                    f"ratio_std={res['ratio_std']:.5g}\n")
+                    f"ratio_std={res['ratio_std']:.5g}")
+            if np.isfinite(res.get('ratio_true_mean', float('nan'))):
+                f.write(f" ratio_true_mean={res['ratio_true_mean']:.5g}")
+            if np.isfinite(res.get('x_al_mean', float('nan'))):
+                f.write(f" x_al_mean={res['x_al_mean']:.5g}")
+            f.write("\n")
             for t_s, why in res.get('skipped', []):
                 f.write(f"# skipped trough at {t_s:.3f} s: {why}\n")
             f.write("#\n")
@@ -3377,6 +3793,572 @@ class VRHEED_App(QMainWindow):
         self.statusBar().showMessage(
             f"Saved {len(res['cycles'])} MME cycle"
             f"{'s' if len(res['cycles']) != 1 else ''} → "
+            f"{os.path.basename(path)}", 6000)
+
+    # -----------------------------------------------------------------------
+    # Ga desorption & substrate-temperature thermometry
+    # -----------------------------------------------------------------------
+
+    def _on_desorb_toggled(self, on):
+        if on and self.time_mme_cb.isChecked():
+            self.time_mme_cb.setChecked(False)
+        self.desorb_label.setVisible(on)
+        for w in self._desorb_headline:
+            w.setVisible(on)
+        self._deriv_cache = {}
+        self._fft_dirty = True
+        if not on:
+            self._reset_desorb()
+            return
+        self._schedule_desorb()
+        if self.histories:
+            self._update_plots(force=True)
+
+    def _on_desorb_mode_changed(self, *_):
+        flux_mode = (self.desorb_mode_combo.currentData() == 'flux')
+        self.desorb_flux_spin.setEnabled(flux_mode)
+        self.desorb_flux_n_spin.setEnabled(flux_mode)
+        self.desorb_flux_al_spin.setEnabled(flux_mode)
+        self.desorb_open_al_spin.setEnabled(
+            flux_mode and self.desorb_flux_al_spin.value() > 0.0)
+        self.desorb_unit_combo.setEnabled(flux_mode)
+        self.btn_desorb_from_fft.setEnabled(flux_mode)
+        self.desorb_theta_spin.setEnabled(not flux_mode)
+        self._on_desorb_param_changed()
+
+    def _on_desorb_unit_changed(self, *_):
+        self._schedule_mme()
+        self._on_desorb_param_changed()
+
+    def _on_coupled_flux_changed(self, *_):
+        flux_mode = (self.desorb_mode_combo.currentData() == 'flux')
+        self.desorb_open_al_spin.setEnabled(
+            flux_mode and self.desorb_flux_al_spin.value() > 0.0)
+        self._schedule_mme()
+        self._on_desorb_param_changed()
+
+    def _on_desorb_open_changed(self, *_):
+        """Sync single recipe Ga open time to MME Shutter open (s)."""
+        if not self._syncing_open and not self._updating_preset:
+            txt = self.desorb_open_edit.text().strip()
+            try:
+                parsed = va.parse_open_times(txt)
+            except ValueError:
+                parsed = 'invalid'
+            if parsed is None or isinstance(parsed, float):
+                self._syncing_open = True
+                try:
+                    self.mme_open_spin.setValue(0.0 if parsed is None else parsed)
+                finally:
+                    self._syncing_open = False
+                self._schedule_mme()
+        self._on_desorb_param_changed()
+
+    def _copy_desorb_temp_to_mme(self):
+        i = self._mme_roi_index()
+        res, err_msg = self._compute_desorb(i) if i is not None else (None, None)
+        tc = res.get('headline_temp_C', float('nan')) if res else float('nan')
+        if not np.isfinite(tc):
+            why = f"\n\n({err_msg})" if err_msg else ""
+            QMessageBox.information(
+                self, "Copy T_sub to MME",
+                "No resolved Ga-desorption temperature in the active selection."
+                f"\n\nMeasure a Ga desorption trace first.{why}")
+            return
+        self.mme_tsub_spin.setValue(round(float(tc), 1))
+        self.statusBar().showMessage(
+            f"MME T_sub set to {tc:.1f} °C — 'MME points' will correct III/N "
+            "for Ga desorption whenever Φ_N > 0.", 6000)
+
+    def _on_desorb_preset_changed(self, *_):
+        if self._updating_preset:
+            return
+        key = self.desorb_preset_combo.currentData()
+        preset = va.GA_DESORB_PRESET_MAP.get(key)
+        if not preset or preset['ea_eV'] is None:
+            self._on_desorb_param_changed()
+            return
+        self._updating_preset = True
+        try:
+            self.desorb_ea_spin.setValue(preset['ea_eV'])
+            self.desorb_tref_spin.setValue(preset['tref_C'])
+            self.desorb_rref_spin.setValue(preset['rref_mls'])
+            if preset.get('theta_ml') is not None:
+                self.desorb_theta_spin.setValue(preset['theta_ml'])
+            if preset.get('mode') is not None:
+                mi = self.desorb_mode_combo.findData(preset['mode'])
+                if mi >= 0:
+                    self.desorb_mode_combo.setCurrentIndex(mi)
+        finally:
+            self._updating_preset = False
+        self._on_desorb_param_changed()
+
+    def _on_desorb_arrh_edited(self, *_):
+        if not self._updating_preset:
+            ci = self.desorb_preset_combo.findData('custom')
+            if ci >= 0 and self.desorb_preset_combo.currentIndex() != ci:
+                self._updating_preset = True
+                try:
+                    self.desorb_preset_combo.setCurrentIndex(ci)
+                finally:
+                    self._updating_preset = False
+        self._schedule_mme()
+        self._on_desorb_param_changed()
+
+    def _on_desorb_param_changed(self, *_):
+        if self.time_desorb_cb.isChecked():
+            self._deriv_cache = {}
+            self._fft_dirty = True
+        self._schedule_desorb()
+
+    def _fill_desorb_flux_from_fft(self):
+        i = self._mme_roi_index()
+        cached = self._fft_cache.get(i) if i is not None else None
+        rate_hz = cached[0] if cached else 0.0
+        if not (np.isfinite(rate_hz) and rate_hz > 0.0):
+            QMessageBox.information(
+                self, "Group-III flux from FFT",
+                "No RHEED oscillation rate is currently detected on the active "
+                "ROI.\n\nSelect an oscillating metal-limited growth trace first, "
+                "or type the calibrated Ga / Al flux directly.")
+            return
+        if self.desorb_unit_combo.currentData() == 'nmmin':
+            val = rate_hz * self.ml_spin.value() * 6.0
+        else:
+            val = rate_hz
+        preset = va.GA_DESORB_PRESET_MAP.get(
+            self.desorb_preset_combo.currentData(), {})
+        use_al = (self.desorb_flux_spin.value() <= 0.0
+                  and (self.desorb_flux_al_spin.value() > 0.0
+                       or preset.get('species') == 'Al'))
+        target_spin = self.desorb_flux_al_spin if use_al else self.desorb_flux_spin
+        who = "Al" if use_al else "Ga"
+        target_spin.setValue(val)
+        self.statusBar().showMessage(
+            f"{who} flux set to {val:.3f} {self.desorb_unit_combo.currentText()} "
+            f"from ROI {i} FFT ({rate_hz:.4f} ML/s).", 5000)
+
+    def _calibrate_desorb_tref(self):
+        """Anchor (T_ref, Φ_ref) from the active selection and a known T_sub."""
+        i = self._mme_roi_index()
+        res, err_msg = self._compute_desorb(i) if i is not None else (None, None)
+        rate = (res.get('headline_rate_mls', float('nan'))
+                if res else float('nan'))
+        if not (np.isfinite(rate) and rate > 0.0):
+            why = f"\n\n({err_msg})" if err_msg else ""
+            QMessageBox.information(
+                self, "Calibrate T_ref",
+                "No resolved Ga desorption rate in the selected region of the "
+                "active ROI.\n\nSelect one or more complete Ga desorption "
+                f"pulses first.{why}")
+            return
+        nm_min = rate * self.ml_spin.value() * 6.0
+        temp, ok = QInputDialog.getDouble(
+            self, "Calibrate Ga desorption reference",
+            f"Measured Φ_des = {rate:.4f} ML/s ({nm_min:.2f} nm/min).\n\n"
+            "Enter the true sample surface temperature (°C) during this run\n"
+            "(e.g. from pyrometer / Al-melt point / band-edge thermometry):",
+            self.desorb_tref_spin.value(), 200.0, 1500.0, 1)
+        if not ok:
+            return
+        cal = va.calibrate_arrhenius_ref(temp, rate)
+        if cal is None:
+            return
+        self._updating_preset = True
+        try:
+            ci = self.desorb_preset_combo.findData('custom')
+            if ci >= 0:
+                self.desorb_preset_combo.setCurrentIndex(ci)
+            self.desorb_tref_spin.setValue(cal[0])
+            self.desorb_rref_spin.setValue(cal[1])
+        finally:
+            self._updating_preset = False
+        self._refresh_desorb(force=True)
+        self.statusBar().showMessage(
+            f"Calibrated Ga desorption: T_ref = {cal[0]:.1f} °C at "
+            f"Φ_ref = {cal[1]:.4f} ML/s (E_a = {self.desorb_ea_spin.value():.3f} eV).",
+            7000)
+
+    def _schedule_desorb(self):
+        self._desorb_key = None
+        timer = getattr(self, '_desorb_timer', None)
+        if timer is not None and self.time_desorb_cb.isChecked():
+            timer.start()
+
+    def _reset_desorb(self):
+        self._desorb_result = {}
+        self._desorb_key = None
+        self._desorb_plotted = None
+        self._clear_desorb_markers()
+        if hasattr(self, 'desorb_label'):
+            self.desorb_label.setText("")
+            self._set_desorb_headline("---", "---")
+
+    def _clear_desorb_markers(self):
+        for plot, item in self._desorb_items:
+            plot.removeItem(item)
+        self._desorb_items = []
+
+    def _to_mls(self, val):
+        """Convert a flux value in the Desorb tab's selected unit to ML/s."""
+        val = float(val)
+        if self.desorb_unit_combo.currentData() == 'nmmin':
+            ml_a = max(self.ml_spin.value(), 1e-6)
+            return val / (ml_a * 6.0)
+        return val
+
+    def _desorb_flux_mls(self):
+        """Incident Ga flux converted to ML/s."""
+        return self._to_mls(self.desorb_flux_spin.value())
+
+    def _desorb_params(self):
+        return (
+            self.desorb_mode_combo.currentData() or 'flux',
+            round(self._desorb_flux_mls(), 8),
+            round(self._to_mls(self.desorb_flux_n_spin.value()), 8),
+            round(self._to_mls(self.desorb_flux_al_spin.value()), 8),
+            self.desorb_open_edit.text().strip(),
+            round(self.desorb_open_al_spin.value(), 6),
+            self.desorb_smooth_spin.value(),
+            self.desorb_theta_spin.value(),
+            self.desorb_ea_spin.value(),
+            self.desorb_tref_spin.value(),
+            self.desorb_rref_spin.value(),
+        )
+
+    def _compute_desorb(self, i):
+        """Return ``(result_dict_or_None, parse_error_or_None)``."""
+        sel = self._mme_selection(i)
+        if sel is None:
+            return None, None
+        (mode, flux_mls, flux_n_mls, flux_al_mls, open_txt, open_al_s,
+         smooth, theta_bl, ea, tref, rref) = self._desorb_params()
+        try:
+            open_spec = va.parse_open_times(open_txt)
+        except ValueError as exc:
+            return None, f"invalid III open (s) '{open_txt}': {exc}"
+        res = va.ga_desorption_pulses(
+            sel[0], sel[1], flux_ga_mls=flux_mls, open_s=open_spec,
+            smooth_s=smooth, mode=mode, theta_bl_ml=theta_bl,
+            ea_eV=ea, tref_C=tref, rref_mls=rref,
+            flux_n_mls=flux_n_mls, flux_al_mls=flux_al_mls,
+            open_al_s=open_al_s if open_al_s > 0.0 else None)
+        return res, None
+
+    def _refresh_desorb(self, force=False):
+        if not self.time_desorb_cb.isChecked():
+            return
+        i = self._mme_roi_index()
+        if i is None:
+            self._reset_desorb()
+            return
+        tt = self.times.get(i)
+        last_t = tt[-1] if tt else None
+        key = (i, self.selected_range, self._desorb_params(),
+               round(self.ml_spin.value(), 5), last_t)
+        now = time.monotonic()
+        if not force and (key == self._desorb_key
+                          or now - self._desorb_last_time < DESORB_REFRESH_S):
+            return
+        self._desorb_key = key
+        self._desorb_last_time = now
+        metric = (self.roi_boxes[i].get('metric', 'mean')
+                  if i < len(self.roi_boxes) else 'mean')
+        res, err_msg = self._compute_desorb(i)
+        self._desorb_result = res or {}
+        self._update_desorb_label(i, res, metric, err_msg)
+        self._draw_desorb_markers()
+
+    def _set_desorb_headline(self, temp_txt, rate_txt):
+        self.desorb_temp_value.setText(temp_txt)
+        self.desorb_rate_value.setText(rate_txt)
+
+    def _update_desorb_label(self, i, res, metric, err_msg=None):
+        fga_active = self._desorb_flux_mls() > 0.0
+        fn_active = self._to_mls(self.desorb_flux_n_spin.value()) > 0.0
+        fal_active = self._to_mls(self.desorb_flux_al_spin.value()) > 0.0
+        preset_sp = va.GA_DESORB_PRESET_MAP.get(
+            self.desorb_preset_combo.currentData(), {}).get('species')
+        if self.desorb_mode_combo.currentData() == 'bilayer':
+            tag = "Al desorb" if preset_sp == 'Al' else "Ga desorb"
+        elif fn_active:
+            tag = ("AlGaN MME desorb" if (fga_active and fal_active)
+                   else "AlN MME desorb" if (fal_active and not fga_active)
+                   else "GaN MME desorb" if fga_active
+                   else "MME III desorb")
+        else:
+            tag = ("III desorb" if (fga_active and fal_active)
+                   else "Al desorb" if (fal_active and not fga_active)
+                   else "Ga desorb" if fga_active
+                   else ("Al desorb" if preset_sp == 'Al' else "III desorb"))
+        if metric not in ('mean', 'max', 'min', 'sum'):
+            prefix = (f"{tag}: ROI {i} is tracking "
+                      f"{ROI_METRIC_LABEL[metric].lower()}, not intensity.  ")
+        else:
+            prefix = f"{tag}: "
+
+        if err_msg:
+            self._set_desorb_headline("---", "---")
+            self.desorb_label.setText(prefix + err_msg)
+            return
+        if res is None:
+            self._set_desorb_headline("---", "---")
+            self.desorb_label.setText(
+                prefix + "select at least one complete Ga pulse.")
+            return
+        if not res or not res.get('pulses'):
+            self._set_desorb_headline("---", "0 pulses")
+            skipped = len(res.get('skipped', [])) if res else 0
+            extra = f" ({skipped} partial)" if skipped else ""
+            self.desorb_label.setText(
+                prefix + f"no complete Ga pulse in selection{extra}.  Each "
+                "needs a bare-surface plateau before A and after G.")
+            return
+
+        pulses = res['pulses']
+        n, nrej = res['n'], res['n_rejected']
+        ht = res.get('headline_temp_C', float('nan'))
+        hte = res.get('headline_temp_err_C', float('nan'))
+        hr = res.get('headline_rate_mls', float('nan'))
+        hre = res.get('headline_rate_err_mls', float('nan'))
+
+        if np.isfinite(ht):
+            t_head = (f"{ht:.1f} ± {hte:.1f}"
+                      if np.isfinite(hte) else f"{ht:.1f}")
+        else:
+            t_head = "unresolved"
+        if np.isfinite(hr):
+            r_head = f"{hr:.3f} ML/s"
+            nm_min = hr * self.ml_spin.value() * 6.0
+            self.desorb_rate_value.setToolTip(
+                f"Φ_des = {hr:.4f}"
+                + (f" ± {hre:.4f}" if np.isfinite(hre) else "")
+                + f" ML/s  ({nm_min:.2f} nm/min at ML = "
+                f"{self.ml_spin.value():.3f} Å)")
+        else:
+            r_head = "unresolved"
+        self._set_desorb_headline(t_head, r_head)
+
+        def pm(key):
+            v = np.array([p[key] for p in pulses], dtype=np.float64)
+            v = v[np.isfinite(v)]
+            if v.size == 0:
+                return "---"
+            return (f"{v.mean():.2f} ± {v.std():.2f} s" if v.size > 1
+                    else f"{v.mean():.2f} s")
+
+        regimes = {p['regime'] for p in pulses if p['regime'] != 'unresolved'}
+        reg_txt = ("droplet" if regimes == {'droplet'}
+                   else "bilayer" if regimes == {'bilayer'}
+                   else "mixed" if regimes else "unresolved")
+        rej = f" (+{nrej} ?)" if nrej else ""
+        parts = [f"{n} pulse{'s' if n != 1 else ''}{rej} ({reg_txt})"]
+        if np.isfinite(ht):
+            parts.append(f"T_sub = {t_head} °C")
+        if np.isfinite(hr):
+            nm_min = hr * self.ml_spin.value() * 6.0
+            df_m = res.get('desorbed_frac_mean', float('nan'))
+            df_txt = (f", {100.0 * df_m:.0f}% of III"
+                      if np.isfinite(df_m) else "")
+            parts.append(f"Φ_des = {hr:.3f} ML/s ({nm_min:.2f} nm/min{df_txt})")
+        if np.isfinite(res.get('iiiv_true_mean', float('nan'))):
+            parts.append(
+                f"III/N {res['iiiv_true_mean']:.2f} "
+                f"(apparent {res['iiiv_apparent_mean']:.2f})")
+        if np.isfinite(res.get('x_al_mean', float('nan'))):
+            parts.append(f"x_Al = {res['x_al_mean']:.3f}")
+        sf = res.get('slope_fit')
+        if sf is not None:
+            if sf['saturated']:
+                parts.append(
+                    f"stepped t_open saturated (slope {sf['slope']:+.2f}, "
+                    "sub-droplet steady state)")
+            elif np.isfinite(sf['rate_mls']):
+                parts.append(
+                    f"slope dt_des/dt_open = {sf['slope']:.3f} "
+                    f"(R² = {sf['r2']:.3f})")
+        if res['mode'] == 'flux':
+            parts.append(f"open {pm('t_open')} · desorb {pm('t_des')}")
+            if (res.get('open_method') == 'detected'
+                    and not any(p['regime'] == 'droplet' for p in pulses)):
+                parts.append("F detected (set recipe III open if droplets formed)")
+        if any(p['regime'] == 'droplet' for p in pulses):
+            parts.append(f"droplet {pm('t_drop')} · τ_BL {pm('t_bilayer')}")
+        elif res['mode'] == 'bilayer':
+            parts.append(f"τ_BL {pm('t_bilayer')}")
+        if n == 0:
+            reasons = sorted({p['note'] for p in pulses if p['note']})
+            if reasons:
+                parts.append(reasons[0])
+        self.desorb_label.setText(prefix + " · ".join(parts))
+
+    def _draw_desorb_markers(self):
+        """Place A/F/D/G markers and per-pulse T_sub labels on the trace."""
+        self._clear_desorb_markers()
+        res = self._desorb_result
+        if not res or not res.get('pulses'):
+            return
+        targets = [(self.plot_time, getattr(self, '_desorb_plotted', None),
+                    self.time_logy_cb.isChecked())]
+        if self.time_deriv_cb.isChecked():
+            targets.append((self.plot_deriv,
+                            self._deriv_cache.get(self._mme_roi_index()), False))
+        pulses = res['pulses']
+        label = len(pulses) <= 30
+        for plot, plotted, log_y in targets:
+            if plotted is None:
+                continue
+            pt, py = (np.asarray(a, dtype=np.float64) for a in plotted)
+            if pt.size < 2:
+                continue
+            for key, (symbol, color) in DESORB_POINT_STYLE.items():
+                # Only draw D separately when droplets formed (D > F); in the
+                # sub-droplet bilayer regime D == F and F already marks it.
+                xs = np.array([
+                    p[key] for p in pulses
+                    if np.isfinite(p[key])
+                    and not (key == 'D' and (not np.isfinite(p['F'])
+                                             or abs(p['D'] - p['F']) < 1e-6)
+                             and np.isfinite(p['F']))])
+                if xs.size == 0:
+                    continue
+                ys = np.interp(xs, pt, py)
+                if log_y:
+                    keep = ys > 0
+                    xs, ys = xs[keep], ys[keep]
+                if xs.size == 0:
+                    continue
+                item = pg.PlotDataItem(xs, ys, pen=None, symbol=symbol,
+                                       symbolSize=10,
+                                       symbolPen=pg.mkPen('w', width=1),
+                                       symbolBrush=pg.mkBrush(*color))
+                item.setZValue(20)
+                plot.addItem(item)
+                self._desorb_items.append((plot, item))
+                if label:
+                    for x, y in zip(xs, ys):
+                        txt = pg.TextItem(key, color=color, anchor=(0.5, 1.3))
+                        txt.setPos(float(x),
+                                   float(np.log10(y)) if log_y else float(y))
+                        txt.setZValue(21)
+                        plot.addItem(txt)
+                        self._desorb_items.append((plot, txt))
+            if label and plot is self.plot_time:
+                self._draw_desorb_temps(plot, pulses, pt, py, log_y)
+
+    def _draw_desorb_temps(self, plot, pulses, pt, py, log_y):
+        """Write each pulse's T_sub (°C) and desorption time in its trough."""
+        for p in pulses:
+            x = p['D'] if (p['regime'] == 'droplet' and np.isfinite(p['D'])
+                           and np.isfinite(p['F'])) else p['F']
+            if np.isfinite(p['F']) and np.isfinite(p['D']):
+                x = 0.5 * (p['F'] + p['D'])
+            elif not np.isfinite(x):
+                x = p['D'] if np.isfinite(p['D']) else p['A']
+            if not np.isfinite(x):
+                continue
+            y = float(np.interp(x, pt, py))
+            if log_y:
+                if y <= 0:
+                    continue
+                y = float(np.log10(y))
+            tc = p['temp_C']
+            td = p['t_des'] if np.isfinite(p['t_des']) else p['t_bilayer']
+            if np.isfinite(tc):
+                td_line = f"\n{td:.1f} s" if np.isfinite(td) else ""
+                s = f"{tc:.1f} °C{td_line}"
+                color = DESORB_TEMP_COLOR
+            else:
+                s = "T_sub\n?"
+                color = (150, 150, 150)
+            txt = pg.TextItem(s, color=color, anchor=(0.5, 1.75))
+            txt.setPos(float(x), y)
+            txt.setZValue(21)
+            plot.addItem(txt)
+            self._desorb_items.append((plot, txt))
+
+    def _export_desorb(self, path=None):
+        i = self._mme_roi_index()
+        res, err_msg = self._compute_desorb(i) if i is not None else (None, None)
+        if err_msg or not res or not res.get('pulses'):
+            detail = f"\n\n({err_msg})" if err_msg else ""
+            QMessageBox.information(
+                self, "Export III desorption",
+                "No complete Group-III (Ga/Al) desorption pulse in the selected "
+                "region of the active ROI.\n\nSelect one or more whole pulses, "
+                f"each with a bare-surface plateau before A and after G.{detail}")
+            return
+        path = self._path_arg(path)
+        if path is None:
+            default_name = datetime.now().strftime(
+                "%Y-%m-%d_%H-%M-%S_IIIDesorb.csv")
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Export III desorption", self._dialog_path(default_name),
+                "CSV (*.csv)")
+            if not path:
+                return
+        self._remember_dir(path)
+        (mode, flux_mls, flux_n_mls, flux_al_mls, open_txt, open_al_s,
+         _sm, theta_bl, ea, tref, rref) = self._desorb_params()
+        ml_a = self.ml_spin.value()
+        lo, hi = self.selected_range
+        cols = ['A', 'A_err', 'F', 'F_err', 'D', 'D_err', 'G', 'G_err',
+                't_open', 't_open_al', 't_des', 't_des_err', 't_drop',
+                't_bilayer', 't_dead', 'rate_mls', 'rate_err_mls', 'temp_C',
+                'temp_err_C', 'iiiv_apparent', 'iiiv_true', 'x_al',
+                'desorbed_frac', 'P', 'I_floor']
+        with open(path, 'w', newline='') as f:
+            f.write("# VRHEED Group-III (Ga/Al) desorption & substrate-temperature export\n")
+            for key, val in self._collect_metadata():
+                f.write(f"# {key}: {val}\n")
+            f.write(f"# ROI: {i}\n")
+            f.write(f"# selection_s: {lo:.4f} to {hi:.4f}\n" if hi > lo
+                    else "# selection_s: whole trace\n")
+            f.write(f"# protocol: {mode}\n")
+            f.write(f"# species: {res.get('species', 'Ga')}\n")
+            f.write(f"# flux_Ga_ML_per_s: {flux_mls:.5f} "
+                    f"({flux_mls * ml_a * 6.0:.4f} nm/min)\n")
+            f.write(f"# flux_N_ML_per_s: {flux_n_mls:.5f} "
+                    f"({flux_n_mls * ml_a * 6.0:.4f} nm/min)\n")
+            f.write(f"# flux_Al_ML_per_s: {flux_al_mls:.5f} "
+                    f"({flux_al_mls * ml_a * 6.0:.4f} nm/min)\n")
+            f.write(f"# theta_BL_ML: {theta_bl:.3f}\n")
+            f.write(f"# iii_shutter_open_spec: {open_txt or 'detect'}\n")
+            f.write(f"# al_shutter_open_s: "
+                    f"{'= III' if open_al_s <= 0 else format(open_al_s, 'g')}\n")
+            f.write(f"# smoothing_s (effective): {res['smooth_s']:.4f}\n")
+            f.write(f"# arrhenius_preset: "
+                    f"{self.desorb_preset_combo.currentText()}\n")
+            f.write(f"# arrhenius_E_a_eV: {ea:.4f}\n")
+            f.write(f"# arrhenius_T_ref_C: {tref:.2f}\n")
+            f.write(f"# arrhenius_Phi_ref_ML_per_s: {rref:.6f}\n")
+            sf = res.get('slope_fit')
+            if sf is not None:
+                f.write(f"# stepped_t_open_fit: n={sf['n']} "
+                        f"slope={sf['slope']:.5g} slope_err={sf['slope_err']:.5g} "
+                        f"intercept_s={sf['intercept_s']:.5g} R2={sf['r2']:.4f} "
+                        f"rate_mls={sf['rate_mls']:.5g} "
+                        f"temp_C={sf['temp_C']:.5g}\n")
+            f.write(f"# summary: n={res['n']} unresolved={res['n_rejected']} "
+                    f"headline_method={res['headline_method']} "
+                    f"headline_rate_mls={res['headline_rate_mls']:.5g} "
+                    f"headline_temp_C={res['headline_temp_C']:.5g} "
+                    f"headline_temp_err_C={res['headline_temp_err_C']:.5g}\n")
+            for t_s, why in res.get('skipped', []):
+                f.write(f"# skipped pulse at {t_s:.3f} s: {why}\n")
+            f.write("#\n")
+            w = csv.writer(f)
+            w.writerow(['pulse', 'regime'] + cols + ['rate_nm_min', 'note'])
+            for k, p in enumerate(res['pulses']):
+                r_nm = (f"{p['rate_mls'] * ml_a * 6.0:.5f}"
+                        if np.isfinite(p['rate_mls']) else '')
+                w.writerow(
+                    [k, p['regime']]
+                    + [f"{p[c]:.5f}" if np.isfinite(p[c]) else '' for c in cols]
+                    + [r_nm, p['note']])
+        self.statusBar().showMessage(
+            f"Saved {len(res['pulses'])} {res.get('species', 'III')} desorption pulse"
+            f"{'s' if len(res['pulses']) != 1 else ''} → "
             f"{os.path.basename(path)}", 6000)
 
     def _fit_x_range(self):
@@ -3511,6 +4493,7 @@ class VRHEED_App(QMainWindow):
         """
         self._fft_dirty = True
         self._schedule_mme()
+        self._schedule_desorb()
         # The peak-count and damped-sine lines have their own 0.5 s throttle
         # (_update_metric_panel); without this they keep showing the previous
         # ROI's numbers for up to half a second after the switch.
@@ -3549,6 +4532,7 @@ class VRHEED_App(QMainWindow):
         self._fft_cache.pop(self.active_roi, None)
         self._deriv_cache.pop(self.active_roi, None)
         self._reset_mme()
+        self._reset_desorb()
         self._fft_dirty = True
         self.statusBar().showMessage(
             f"ROI {self.active_roi} now tracks {ROI_METRIC_LABEL[key].lower()} "
@@ -3597,6 +4581,7 @@ class VRHEED_App(QMainWindow):
         self._fft_cache = {}
         self._deriv_cache = {}
         self._reset_mme()
+        self._reset_desorb()
         self.active_roi = -1
         self._sync_metric_combo()
         if not self.roi_boxes:
@@ -3607,6 +4592,7 @@ class VRHEED_App(QMainWindow):
         self.active_roi = -1; self._roi_cache = {}; self._fft_cache = {}
         self._deriv_cache = {}
         self._reset_mme()
+        self._reset_desorb()
         self._fft_dirty = True
         for c in list(self.time_curves.values()): self.plot_time.removeItem(c)
         for c in list(self.fft_curves.values()):  self.plot_fft.removeItem(c)
@@ -4075,6 +5061,22 @@ class VRHEED_App(QMainWindow):
                         on=self.sim_on_cb.isChecked(),
                         order=self.sim_order.value(),
                         origin=list(self._sim_origin)),
+            'desorb': {
+                'mode': self.desorb_mode_combo.currentData(),
+                'flux': self.desorb_flux_spin.value(),
+                'flux_n': self.desorb_flux_n_spin.value(),
+                'flux_al': self.desorb_flux_al_spin.value(),
+                'unit': self.desorb_unit_combo.currentData(),
+                'open': self.desorb_open_edit.text().strip(),
+                'open_al': self.desorb_open_al_spin.value(),
+                'smooth_s': self.desorb_smooth_spin.value(),
+                'preset': self.desorb_preset_combo.currentData(),
+                'ea_eV': self.desorb_ea_spin.value(),
+                'tref_C': self.desorb_tref_spin.value(),
+                'rref_mls': self.desorb_rref_spin.value(),
+                'theta_ml': self.desorb_theta_spin.value(),
+                'mme_tsub_C': self.mme_tsub_spin.value(),
+            },
         }
         with open(path, 'w') as f:
             json.dump(payload, f, indent=2)
@@ -4141,6 +5143,35 @@ class VRHEED_App(QMainWindow):
         if isinstance(origin, (list, tuple)) and len(origin) == 2:
             self._set_sim_origin(*origin)
         self._mark_sim_dirty()
+
+        des = data.get('desorb') or {}
+        if des:
+            self._updating_preset = True
+            try:
+                for key, combo in (('preset', self.desorb_preset_combo),
+                                   ('mode', self.desorb_mode_combo),
+                                   ('unit', self.desorb_unit_combo)):
+                    if des.get(key) is not None:
+                        ci = combo.findData(des[key])
+                        if ci >= 0:
+                            combo.setCurrentIndex(ci)
+                for key, spin in (('flux', self.desorb_flux_spin),
+                                  ('flux_n', self.desorb_flux_n_spin),
+                                  ('flux_al', self.desorb_flux_al_spin),
+                                  ('open_al', self.desorb_open_al_spin),
+                                  ('smooth_s', self.desorb_smooth_spin),
+                                  ('ea_eV', self.desorb_ea_spin),
+                                  ('tref_C', self.desorb_tref_spin),
+                                  ('rref_mls', self.desorb_rref_spin),
+                                  ('theta_ml', self.desorb_theta_spin),
+                                  ('mme_tsub_C', self.mme_tsub_spin)):
+                    if des.get(key) is not None:
+                        spin.setValue(float(des[key]))
+                if des.get('open') is not None:
+                    self.desorb_open_edit.setText(str(des['open']))
+            finally:
+                self._updating_preset = False
+            self._on_desorb_mode_changed()
 
         # The calibration and geometry just changed, so the lattice readout
         # (which caches its last numbers) must be recomputed.
@@ -4352,6 +5383,20 @@ class VRHEED_App(QMainWindow):
             'analysis/history_min':  self.hist_spin,
             'analysis/mme_smooth_s': self.mme_smooth_spin,
             'analysis/mme_open_s':   self.mme_open_spin,
+            'desorb/preset':         self.desorb_preset_combo,
+            'desorb/mode':           self.desorb_mode_combo,
+            'desorb/flux':           self.desorb_flux_spin,
+            'desorb/flux_n':         self.desorb_flux_n_spin,
+            'desorb/flux_al':        self.desorb_flux_al_spin,
+            'desorb/unit':           self.desorb_unit_combo,
+            'desorb/open':           self.desorb_open_edit,
+            'desorb/open_al':        self.desorb_open_al_spin,
+            'desorb/smooth_s':       self.desorb_smooth_spin,
+            'desorb/ea_eV':          self.desorb_ea_spin,
+            'desorb/tref_C':         self.desorb_tref_spin,
+            'desorb/rref_mls':       self.desorb_rref_spin,
+            'desorb/theta_ml':       self.desorb_theta_spin,
+            'desorb/mme_tsub_C':     self.mme_tsub_spin,
             'display/colormap':      self.cmap_combo,
             'display/contrast_auto': self.contrast_auto_cb,
             'display/level_lo':      self.level_lo,
@@ -4375,6 +5420,8 @@ class VRHEED_App(QMainWindow):
             return w.currentIndex()
         if isinstance(w, QCheckBox):
             return w.isChecked()
+        if isinstance(w, QLineEdit):
+            return w.text()
         return w.value()
 
     @staticmethod
@@ -4394,6 +5441,8 @@ class VRHEED_App(QMainWindow):
             if isinstance(v, str):
                 v = v.strip().lower() in ('true', '1', 'yes', 'on')
             w.setChecked(bool(v))
+        elif isinstance(w, QLineEdit):
+            w.setText("" if v is None else str(v))
         elif isinstance(w, QSpinBox):
             w.setValue(int(float(v)))
         else:
@@ -4410,18 +5459,23 @@ class VRHEED_App(QMainWindow):
 
     def _apply_setting_values(self, values):
         widgets = self._setting_widgets()
-        for key, val in values.items():
-            try:
-                if key == 'sim/origin':
-                    if isinstance(val, str):
-                        val = [float(p) for p in val.split(',')]
-                    if len(val) != 2:
-                        raise ValueError("origin needs two numbers")
-                    self._set_sim_origin(*val)
-                elif key in widgets:
-                    self._widget_set(widgets[key], val)
-            except Exception as e:
-                logger.warning("Ignoring stored setting %s=%r: %s", key, val, e)
+        self._updating_preset = True
+        try:
+            for key, val in values.items():
+                try:
+                    if key == 'sim/origin':
+                        if isinstance(val, str):
+                            val = [float(p) for p in val.split(',')]
+                        if len(val) != 2:
+                            raise ValueError("origin needs two numbers")
+                        self._set_sim_origin(*val)
+                    elif key in widgets:
+                        self._widget_set(widgets[key], val)
+                except Exception as e:
+                    logger.warning("Ignoring stored setting %s=%r: %s", key, val, e)
+        finally:
+            self._updating_preset = False
+        self._on_desorb_mode_changed()
         self._mark_sim_dirty()
 
     def _restore_settings(self):

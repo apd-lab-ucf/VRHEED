@@ -1,4 +1,4 @@
-VRHEED 2.3.1 — running from source on Windows
+VRHEED 2.4.0 — running from source on Windows
 =============================================
 
 1.  Python version: LET THE CAMERA DECIDE.
@@ -71,7 +71,16 @@ VRHEED 2.3.1 — running from source on Windows
 
         pip install spinnaker_python-<version>-cp311-cp311-win_amd64.whl
 
-    The cp311 part must match your Python version.
+    The cp311 part must match your Python version, and <version> must
+    match the installed Spinnaker SDK exactly.  When you upgrade the SDK,
+    upgrade the wheel too.
+
+    On Python 3.10, PySpin 4.3 and newer is built for numpy 1.x.  Keep
+    numpy below 2 when installing the other packages:
+
+        py -3.10 -m pip install -r requirements.txt "numpy<2"
+
+    Add --no-deps when installing the wheel to leave numpy alone.
 
 4.  Check what VRHEED can see before you run it.  This takes about a
     second and prints the camera drivers found and the cameras found:
@@ -150,6 +159,11 @@ All three print "all checks passed" and exit 0 on success.
 
 Building the .exe (optional)
 ----------------------------
+The VRHEED.exe attached to GitHub releases has NO FLIR support, because
+PySpin is not on PyPI and cannot be bundled there.  For a live FLIR
+camera, run from source or build the exe on the camera PC.  Rebuild it
+whenever you change the PySpin version.
+
 You do NOT need the exe to use VRHEED.  "py launch.py" is the same
 program.  Build only when you want to hand it to someone who will not
 install Python.
@@ -247,6 +261,43 @@ PySpin imports but Spinnaker reports 0 cameras
 
     Step 4 prints the SDK version found on disk.  A 4.2 binding on a
     4.3 runtime can enumerate nothing.
+
+SpinView lists no network adapters, or reports that it cannot find
+cormem.sys ("memory allocator")
+    CorMem.sys is a Teledyne driver installed with Spinnaker.  Copies
+    up to version 9.0.0.0 have a security flaw (CVE-2026-38194), and
+    Microsoft Defender may quarantine them.  SpinView then shows USB
+    adapters only.  To check, in PowerShell as administrator:
+
+        Get-CimInstance Win32_SystemDriver |
+          Where-Object Name -like 'CorMem*'
+        Get-WinEvent -FilterHashtable @{
+          LogName='Microsoft-Windows-Windows Defender/Operational'
+          Id=1116,1117} | Where-Object Message -like '*cormem*'
+
+    Do NOT restore the file or add a Defender exclusion.  Install
+    Spinnaker 4.3.0.190 or newer (its release notes list a Sapera
+    Memory Manager security patch), reboot, then install the matching
+    PySpin wheel.  Not yet confirmed on a camera PC as of 2026-12-24.
+
+GigE camera answers on the network but SpinView does not show it
+    The network adapter needs an address on the camera's subnet.  A
+    camera with no DHCP server usually takes a 169.254.x.x address, so
+    give the adapter one too (PowerShell as administrator, with your
+    adapter's name):
+
+        New-NetIPAddress -InterfaceAlias "Ethernet" `
+          -IPAddress 169.254.0.10 -PrefixLength 16
+
+    Do this only on an adapter with a static address; on a DHCP one it
+    turns DHCP off.  Also check that no second adapter in use has a
+    169.254.x.x address, or Windows may pick the wrong one.
+
+Fine checkerboard over the image from a color camera
+    The camera is sending raw Bayer data, which VRHEED shows as is, and
+    it can affect intensity readings.  Set Pixel Format to Mono8 in
+    SpinView.  Save it to a User Set and make that the default, or it
+    can reset when the camera loses power.
 
 Nothing is wrong but you want to try the app anyway
     Pick "Simulated RHEED pattern" in the Source box.  It draws a
