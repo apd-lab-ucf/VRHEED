@@ -264,16 +264,6 @@ FFT_REFRESH_S = 0.25
 PLOT_REFRESH_S  = 0.10    # ~10 Hz time-trace redraw
 SLICE_REFRESH_S = 0.20    # ~5 Hz slice profile / FWHM / streak redraw
 
-# MME cycle analysis refresh period.  It walks the whole selection with a
-# hinge fit per point; once a second is plenty during a live growth.
-MME_REFRESH_S = 1.0
-
-# Marker colour per MME point: opening, bump, shutter close, consumption end.
-MME_POINT_STYLE = {'A': ('t', (46, 204, 113)), 'B': ('o', (241, 196, 15)),
-                   'F': ('t1', (231, 76, 60)), 'G': ('s', (52, 152, 219))}
-# Per-cycle III/V text under each trough; matches the Growth Metrics line.
-MME_RATIO_COLOR = (241, 196, 15)
-
 # Ga desorption & substrate-temperature thermometry refresh and marker styles:
 # A (Ga open), F (Ga close), D (droplet depletion -> bilayer onset), G (bare).
 DESORB_REFRESH_S = 1.0
@@ -675,11 +665,9 @@ class VRHEED_App(QMainWindow):
         self._play_budget        = 0.0    # fractional frames owed to playback
         self._last_dir           = ""     # starting folder for file dialogs
 
-        # Lattice metrology
         # Throttled analysis results for the metrics panel
         self._last_stat_time = 0.0
         self._stat_cache  = {}
-        self._fit_cache   = {}
         # Spectrum cache: idx -> (rate, mag, freq, sub_t, sub_v), refreshed at
         # most every FFT_REFRESH_S or immediately when _fft_dirty is set.
         self._fft_cache      = {}
@@ -692,28 +680,22 @@ class VRHEED_App(QMainWindow):
         self._slice_dirty      = True
         self._last_meas_frame  = None
         self._last_time_ylabel = None
-        self._last_deriv_ylabel = None
         self._region_timer = QTimer(self)
         self._region_timer.setSingleShot(True)
         self._region_timer.setInterval(150)
         self._region_timer.timeout.connect(self._on_region_settled)
 
-        # MME shutter-cycle analysis (active ROI only).  The result is
-        # recomputed at most every MME_REFRESH_S, and once more shortly after
-        # the selection or a setting stops changing (self._mme_timer), so it
-        # is never left stale while paused.
-        self._mme_result     = {}
-        self._mme_key        = None
-        self._mme_last_time  = 0.0
-        self._mme_items      = []       # plot items for the A/B/F/G markers
-        self._mme_plotted    = None     # (t, y) of the active ROI as drawn
-        # Smoothed-derivative cache per ROI: idx -> (t, dI/dt), refreshed with
-        # the spectra rather than per frame.
-        self._deriv_cache    = {}
-        self._mme_timer = QTimer(self)
-        self._mme_timer.setSingleShot(True)
-        self._mme_timer.setInterval(300)
-        self._mme_timer.timeout.connect(lambda: self._refresh_mme(force=True))
+        # Coalesce rapid slider drags into a single camera write so GigE/USB
+        # cameras jump straight to the target gain/exposure instead of queuing
+        # dozens of intermediate GenICam round-trips.
+        self._gain_timer = QTimer(self)
+        self._gain_timer.setSingleShot(True)
+        self._gain_timer.setInterval(40)
+        self._gain_timer.timeout.connect(self._flush_gain)
+        self._exp_timer = QTimer(self)
+        self._exp_timer.setSingleShot(True)
+        self._exp_timer.setInterval(50)
+        self._exp_timer.timeout.connect(self._flush_exp)
 
         # Ga desorption & Arrhenius T_sub thermometry (active ROI only).
         self._desorb_result    = {}
@@ -733,11 +715,6 @@ class VRHEED_App(QMainWindow):
         self._a_ref       = None    # reference lattice constant for strain
         self._last_spacing_px = float('nan')
         self._last_a      = float('nan')
-
-        # Simulation overlay
-        self._sim_pattern = []
-        self._sim_dirty   = True
-        self._pick_origin = False
 
         self._setup_ui()
         # Snapshot the built-in defaults before user settings overwrite them,
@@ -815,6 +792,7 @@ class VRHEED_App(QMainWindow):
         left_split.addWidget(self.cam_label)
 
         slice_container = QWidget()
+        self.slice_container = slice_container
         slice_container.setStyleSheet("background:#2c3e50;")
         slice_container.setMinimumHeight(120)
         slice_vlay = QVBoxLayout(slice_container)
@@ -856,8 +834,9 @@ class VRHEED_App(QMainWindow):
             lambda v: self.plot_slice.setLogMode(y=v))
         slice_vlay.addWidget(self.plot_slice)
 
+        slice_container.setVisible(False)
         left_split.addWidget(slice_container)
-        left_split.setSizes([750, 200])
+        left_split.setSizes([950, 0])
 
         splitter.addWidget(left_split)
 
@@ -886,7 +865,6 @@ class VRHEED_App(QMainWindow):
         self.tabs.addTab(self._build_analysis_tab(), "Analysis")
         self.tabs.addTab(self._build_desorb_tab(),   "Desorb")
         self.tabs.addTab(self._build_lattice_tab(),  "Lattice")
-        self.tabs.addTab(self._build_sim_tab(),      "Simulate")
         self.tabs.setMinimumHeight(230)
         # 2.2: raised from 300 to fit the Source chooser on the Camera tab.
         # The cap is what stops the control dashboard growing until the plots
@@ -934,21 +912,13 @@ class VRHEED_App(QMainWindow):
         btn_fitx.setFixedWidth(48)
         btn_fitx.setToolTip("Set the time axis to span all recorded data")
         btn_fitx.clicked.connect(self._fit_x_range)
-        self.time_deriv_cb = QCheckBox("dI/dt")
-        self.time_deriv_cb.setToolTip(
-            "Show a dI/dt panel under the time plot: the smoothed time\n"
-            "derivative of every ROI (Savitzky-Golay, window set by\n"
-            "'MME smooth' on the Analysis tab), on the same time axis.")
-        self.time_deriv_cb.toggled.connect(self._on_deriv_toggled)
-        self.time_mme_cb = QCheckBox("MME points")
+        self.time_mme_cb = QCheckBox("MME")
         self.time_mme_cb.setToolTip(
-            "Find the metal-modulated-epitaxy shutter-cycle points in the\n"
-            "selected region of the active ROI and mark them on the trace:\n"
-            "  A  shutter opens        B  bump after opening\n"
-            "  F  shutter closes       G  excess metal consumed\n"
-            "III/V = (G - A) / (F - A) per cycle, written in each trough\n"
-            "(up to 30 cycles); run average in Growth Metrics.\n"
-            "Select whole cycles, each with a dead-time plateau before and after.")
+            "Simple MME III/V ratio from the selection window:\n"
+            "  Total time = right bound − left bound of the FFT window\n"
+            "  III/V = total time / shutter open time\n"
+            "Set 'Shutter open (s)' on the Analysis tab and drag the green\n"
+            "window bounds across one MME cycle.")
         self.time_mme_cb.toggled.connect(self._on_mme_toggled)
         self.time_desorb_cb = QCheckBox("III desorb")
         self.time_desorb_cb.setToolTip(
@@ -975,22 +945,12 @@ class VRHEED_App(QMainWindow):
             "Show and compute the FFT spectrum and oscillation metrics.\n"
             "Untick to hide the FFT panel and skip FFT computation during\n"
             "MME, desorption, or high-speed playback.")
-        self.sine_fit_cb = QCheckBox("Sine fit")
-        self.sine_fit_cb.setChecked(False)
-        self.sine_fit_cb.setToolTip(
-            "Fit a damped sine wave to the selected region for rate\n"
-            "uncertainty and 1/e decay time (τ).  Off by default to keep\n"
-            "live acquisition responsive.")
-        self.sine_fit_cb.toggled.connect(self._on_sine_fit_toggled)
-        time_ctrl2.addWidget(self.time_deriv_cb)
         time_ctrl2.addWidget(self.time_mme_cb)
         time_ctrl2.addWidget(self.time_desorb_cb)
         time_ctrl2.addWidget(self.show_fft_cb)
-        time_ctrl2.addWidget(self.sine_fit_cb)
         time_ctrl2.addStretch()
 
-        # The three plots share a vertical splitter, so the operator can give
-        # the time trace, dI/dt or the spectrum the room they need.
+        # Time trace and FFT spectrum share a vertical splitter.
         self.plot_splitter = QSplitter(Qt.Vertical)
         self.plot_splitter.setHandleWidth(6)
         self.plot_splitter.setChildrenCollapsible(False)
@@ -1016,14 +976,9 @@ class VRHEED_App(QMainWindow):
         self.plot_time.setClipToView(True)
         self.time_logy_cb.toggled.connect(
             lambda v: self.plot_time.setLogMode(y=v))
-        # MME text labels sit in view coordinates (log10 y on a log axis), so
-        # re-place them at once; otherwise, while paused, they stay where they
-        # were and stretch the autorange.
-        self.time_logy_cb.toggled.connect(
-            lambda _v: self._draw_mme_markers() if self.time_mme_cb.isChecked() else None)
         self.time_logy_cb.toggled.connect(
             lambda _v: self._draw_desorb_markers() if self.time_desorb_cb.isChecked() else None)
-        # Draggable region selector (replaces matplotlib SpanSelector)
+        # Draggable region selector (FFT window & MME total-time window)
         self.region = pg.LinearRegionItem(
             brush=pg.mkBrush(26, 188, 156, 40),
             pen=pg.mkPen('#1abc9c', width=1))
@@ -1033,31 +988,6 @@ class VRHEED_App(QMainWindow):
         self.plot_time.setMinimumHeight(80)
         tp.addWidget(self.plot_time)
         self.plot_splitter.addWidget(time_pane)
-
-        # dI/dt panel ──────────────────────────────────────────────────────
-        # Its own plot, x-linked to the time plot so zoom and pan follow.
-        # Hidden until the dI/dt box is ticked.
-        self.plot_deriv = pg.PlotWidget(title="dI/dt  (smoothed)")
-        self.plot_deriv.showGrid(x=True, y=True, alpha=0.3)
-        self.plot_deriv.setLabel('bottom', 'Time', units='s')
-        self.plot_deriv.setLabel('left', 'per s')
-        self.plot_deriv.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.plot_deriv.setDownsampling(auto=True, mode='peak')
-        self.plot_deriv.setClipToView(True)
-        self.plot_deriv.setXLink(self.plot_time)
-        zero = pg.InfiniteLine(pos=0.0, angle=0,
-                               pen=pg.mkPen('#95a5a6', width=1, style=Qt.DashLine))
-        self.plot_deriv.addItem(zero)
-        # Shows the selection; it is dragged on the time plot.
-        self.deriv_region = pg.LinearRegionItem(
-            brush=pg.mkBrush(26, 188, 156, 25),
-            pen=pg.mkPen('#1abc9c', width=1), movable=False)
-        self.deriv_region.setZValue(10)
-        self.plot_deriv.addItem(self.deriv_region)
-        self.plot_deriv.setMinimumHeight(80)
-        self.plot_deriv.setVisible(False)
-        self.plot_splitter.addWidget(self.plot_deriv)
-        self.deriv_curves = {}
 
         # FFT Spectrum plot ────────────────────────────────────────────────
         fft_ctrl = QHBoxLayout()
@@ -1086,7 +1016,7 @@ class VRHEED_App(QMainWindow):
         fp.addWidget(self.plot_fft)
         self.plot_splitter.addWidget(fft_pane)
         self.show_fft_cb.toggled.connect(self._on_fft_toggled)
-        self.plot_splitter.setSizes([400, 0, 300])
+        self.plot_splitter.setSizes([400, 300])
         self.dash_splitter.addWidget(self.plot_splitter)
         self.dash_splitter.setStretchFactor(0, 0)
         self.dash_splitter.setStretchFactor(1, 1)
@@ -1186,9 +1116,6 @@ class VRHEED_App(QMainWindow):
         act(m, "&Snap image…", self._snap_image, "Ctrl+S")
         act(m, "&Record video…", self._toggle_recording, "Ctrl+R")
         act(m, "Save &CSV…", self._save_csv, "Ctrl+E")
-        act(m, "Export &MME cycles…", self._export_mme, None,
-            "Write the A/B/F/G times and III/V ratio of every MME shutter "
-            "cycle in the selected region of the active ROI")
         act(m, "Export &III desorption…", self._export_desorb, None,
             "Write the A/F/D/G times, Group-III (Ga/Al) desorption flux, and "
             "inferred substrate temperature T_sub (°C) of every pulse in the "
@@ -1221,6 +1148,13 @@ class VRHEED_App(QMainWindow):
         act(m, "Rotate 90° CW", self._on_rotate_cw, "Ctrl+]")
         act(m, "Rotate 90° CCW", self._on_rotate_ccw, "Ctrl+[")
         m.addSeparator()
+        self.act_show_slice = QAction("Horizontal &slice", self)
+        self.act_show_slice.setCheckable(True)
+        self.act_show_slice.setChecked(False)
+        self.act_show_slice.setStatusTip(
+            "Show or hide the horizontal profile slice plot beneath the camera")
+        self.act_show_slice.toggled.connect(self._on_slice_toggled)
+        m.addAction(self.act_show_slice)
         act(m, "Fit time axis to data", self._fit_x_range)
 
         m = mb.addMenu("&ROI")
@@ -1253,23 +1187,15 @@ class VRHEED_App(QMainWindow):
 
         self.gain_slider, self.gain_spin = self._param_row(
             cfg, 1, "Gain:", 0.0, 40.0, 15.0, scale=10)
-        self.gain_slider.valueChanged.connect(
-            lambda v: (self.gain_spin.setValue(v / 10.0), self._on_gain(v / 10.0)))
-        self.gain_spin.valueChanged.connect(
-            lambda v: (self.gain_slider.blockSignals(True),
-                       self.gain_slider.setValue(int(v * 10)),
-                       self.gain_slider.blockSignals(False),
-                       self._on_gain(v)))
+        self.gain_slider.valueChanged.connect(self._on_gain_slider)
+        self.gain_slider.sliderReleased.connect(self._flush_gain)
+        self.gain_spin.valueChanged.connect(self._on_gain_spin)
 
         self.exp_slider, self.exp_spin = self._param_row(
             cfg, 2, "Exp (ms):", 1.0, 100000.0, 100.0, scale=1)
-        self.exp_slider.valueChanged.connect(
-            lambda v: (self.exp_spin.setValue(float(v)), self._on_exp(float(v))))
-        self.exp_spin.valueChanged.connect(
-            lambda v: (self.exp_slider.blockSignals(True),
-                       self.exp_slider.setValue(int(v)),
-                       self.exp_slider.blockSignals(False),
-                       self._on_exp(v)))
+        self.exp_slider.valueChanged.connect(self._on_exp_slider)
+        self.exp_slider.sliderReleased.connect(self._flush_exp)
+        self.exp_spin.valueChanged.connect(self._on_exp_spin)
 
         # FPS + binning row
         fb_row = QHBoxLayout()
@@ -1491,6 +1417,14 @@ class VRHEED_App(QMainWindow):
         self.zoom_label = QLabel("Zoom: 1.0×")
         self.zoom_label.setStyleSheet("color:#bdc3c7;")
         zrow.addWidget(self.zoom_label)
+        zrow.addSpacing(12)
+        self.show_slice_cb = QCheckBox("Horizontal slice")
+        self.show_slice_cb.setChecked(False)
+        self.show_slice_cb.setToolTip(
+            "Show the horizontal intensity profile panel below the camera view.\n"
+            "Off by default for a cleaner view and faster live acquisition.")
+        self.show_slice_cb.toggled.connect(self._on_slice_toggled)
+        zrow.addWidget(self.show_slice_cb)
         zrow.addStretch()
         g.addLayout(zrow, 4, 0, 1, 3)
 
@@ -1564,34 +1498,18 @@ class VRHEED_App(QMainWindow):
         self.track_combo.currentIndexChanged.connect(self._on_track_changed)
         g.addWidget(self.track_combo, 4, 1, 1, 3)
 
-        g.addWidget(QLabel("MME smooth (s):"), 5, 0, alignment=Qt.AlignRight)
-        self.mme_smooth_spin = QDoubleSpinBox()
-        self.mme_smooth_spin.setRange(0.03, 10.0); self.mme_smooth_spin.setValue(0.30)
-        self.mme_smooth_spin.setSingleStep(0.05); self.mme_smooth_spin.setDecimals(2)
-        self.mme_smooth_spin.setFixedWidth(75)
-        self.mme_smooth_spin.setToolTip(
-            "Savitzky-Golay window for dI/dt and for FINDING the MME cycles.\n"
-            "It does not set the timing: A, F and G come from straight-line\n"
-            "fits to the raw trace.  Raise it if noisy data finds too few\n"
-            "cycles; keep it well below the shutter open time.")
-        self.mme_smooth_spin.valueChanged.connect(self._on_mme_param_changed)
-        g.addWidget(self.mme_smooth_spin, 5, 1)
-
-        g.addWidget(QLabel("III open (s):"), 5, 2, alignment=Qt.AlignRight)
+        g.addWidget(QLabel("Shutter open (s):"), 5, 0, alignment=Qt.AlignRight)
         self.mme_open_spin = QDoubleSpinBox()
-        self.mme_open_spin.setRange(0.0, 600.0); self.mme_open_spin.setValue(0.0)
-        self.mme_open_spin.setSingleStep(0.1); self.mme_open_spin.setDecimals(2)
+        self.mme_open_spin.setRange(0.01, 600.0); self.mme_open_spin.setValue(10.0)
+        self.mme_open_spin.setSingleStep(0.5); self.mme_open_spin.setDecimals(2)
         self.mme_open_spin.setFixedWidth(75)
-        self.mme_open_spin.setSpecialValueText("detect")
+        self.mme_open_spin.setKeyboardTracking(False)
         self.mme_open_spin.setToolTip(
-            "Group-III (Ga or Al) shutter open time from the growth recipe,\n"
-            "synced two-way with III open (s) on the Desorb tab.\n"
-            "'detect' (0): A and F are both found in the trace.\n"
-            "A value: only the sharper shutter edge (A or F) comes from the\n"
-            "data, the other is that edge \u00b1 the open time. Use it when you\n"
-            "know it: F is often a gentle kink and the main error source.")
+            "Group-III shutter open time (s) for MME.\n"
+            "Drag the two bounds of the FFT window on the time plot to span\n"
+            "the full MME cycle (total time); III/V = total time / shutter open.")
         self.mme_open_spin.valueChanged.connect(self._on_mme_param_changed)
-        g.addWidget(self.mme_open_spin, 5, 3)
+        g.addWidget(self.mme_open_spin, 5, 1)
 
         self.osc_note = QLabel("")
         self.osc_note.setStyleSheet("color:#bdc3c7;font-size:9pt;")
@@ -1790,23 +1708,6 @@ class VRHEED_App(QMainWindow):
             "Reference substrate temperature (°C) at which Φ_ref is defined.")
         self.desorb_tref_spin.valueChanged.connect(self._on_desorb_arrh_edited)
         arr_row.addWidget(self.desorb_tref_spin, 1)
-
-        arr_row.addWidget(QLabel("MME T:"))
-        self.mme_tsub_spin = QDoubleSpinBox()
-        self.mme_tsub_spin.setRange(0.0, 1800.0)
-        self.mme_tsub_spin.setDecimals(1)
-        self.mme_tsub_spin.setSingleStep(5.0)
-        self.mme_tsub_spin.setValue(0.0)
-        self.mme_tsub_spin.setSpecialValueText("off")
-        self.mme_tsub_spin.setKeyboardTracking(False)
-        self.mme_tsub_spin.setToolTip(
-            "Sample temperature (°C) used by 'MME points' to correct apparent\n"
-            "III/V = (G − A)/(F − A) for Group-III (Ga or Al) desorption when Φ_N > 0:\n"
-            "  III/N_true = (1 + Φ_des(T)/Φ_N) · (G − A)/(F − A)\n"
-            "Set 0 ('off') for low-temperature MME with negligible desorption,\n"
-            "or click '→MME' below after a vacuum Ga/Al-desorption check.")
-        self.mme_tsub_spin.valueChanged.connect(self._on_coupled_flux_changed)
-        arr_row.addWidget(self.mme_tsub_spin, 1)
         g.addLayout(arr_row, 4, 1, 1, 3)
 
         g.addWidget(QLabel("Φ_ref:"), 5, 0, alignment=Qt.AlignRight)
@@ -1838,14 +1739,6 @@ class VRHEED_App(QMainWindow):
         self.desorb_theta_spin.valueChanged.connect(self._on_desorb_param_changed)
         cal_row.addWidget(self.desorb_theta_spin)
 
-        btn_to_mme = QPushButton("→MME")
-        btn_to_mme.setFixedWidth(48)
-        btn_to_mme.setToolTip(
-            "Copy the currently measured Ga-desorption T_sub (°C) into MME T\n"
-            "so 'MME points' corrects III/N for Ga desorption at this T_sub.")
-        btn_to_mme.clicked.connect(self._copy_desorb_temp_to_mme)
-        cal_row.addWidget(btn_to_mme)
-
         btn_cal = QPushButton("Cal T_ref…")
         btn_cal.setStyleSheet("background:#16a085;color:white;")
         btn_cal.setToolTip(
@@ -1870,7 +1763,6 @@ class VRHEED_App(QMainWindow):
         self.energy_spin = QDoubleSpinBox()
         self.energy_spin.setRange(1.0, 100.0); self.energy_spin.setValue(20.0)
         self.energy_spin.setSingleStep(0.5); self.energy_spin.setMinimumWidth(80)
-        self.energy_spin.valueChanged.connect(self._mark_sim_dirty)
         g.addWidget(self.energy_spin, 0, 1)
 
         g.addWidget(QLabel("Known a (Å):"), 0, 2, alignment=Qt.AlignRight)
@@ -1886,7 +1778,6 @@ class VRHEED_App(QMainWindow):
         self.dist_spin = QDoubleSpinBox()
         self.dist_spin.setRange(10.0, 2000.0); self.dist_spin.setValue(300.0)
         self.dist_spin.setSingleStep(5.0); self.dist_spin.setMinimumWidth(80)
-        self.dist_spin.valueChanged.connect(self._mark_sim_dirty)
         g.addWidget(self.dist_spin, 1, 1)
 
         g.addWidget(QLabel("Pixel (mm):"), 1, 2, alignment=Qt.AlignRight)
@@ -1935,76 +1826,6 @@ class VRHEED_App(QMainWindow):
         g.setRowStretch(4, 1)
         return page
 
-    def _build_sim_tab(self):
-        page = QWidget()
-        g = QGridLayout(page)
-        g.setSpacing(4)
-
-        def spin(lo, hi, val, dec=3, step=0.01):
-            s = QDoubleSpinBox()
-            s.setRange(lo, hi); s.setValue(val); s.setDecimals(dec)
-            s.setSingleStep(step); s.setMinimumWidth(80)
-            s.valueChanged.connect(self._mark_sim_dirty)
-            return s
-
-        self.sim_on_cb = QCheckBox("Overlay simulated pattern")
-        self.sim_on_cb.setToolTip(
-            "Kinematic Ewald-sphere construction for a 2-D surface mesh.\n"
-            "Use it to identify an azimuth, confirm a reconstruction, or\n"
-            "check that the streak spacing you measure is the order you think.")
-        g.addWidget(self.sim_on_cb, 0, 0, 1, 4)
-
-        g.addWidget(QLabel("a (Å):"), 1, 0, alignment=Qt.AlignRight)
-        self.sim_a = spin(0.5, 100.0, 3.905); g.addWidget(self.sim_a, 1, 1)
-        g.addWidget(QLabel("b (Å):"), 1, 2, alignment=Qt.AlignRight)
-        self.sim_b = spin(0.5, 100.0, 3.905); g.addWidget(self.sim_b, 1, 3)
-
-        g.addWidget(QLabel("γ (°):"), 2, 0, alignment=Qt.AlignRight)
-        self.sim_gamma = spin(30.0, 150.0, 90.0, dec=1, step=1.0)
-        g.addWidget(self.sim_gamma, 2, 1)
-        g.addWidget(QLabel("Azimuth (°):"), 2, 2, alignment=Qt.AlignRight)
-        self.sim_azim = spin(-180.0, 180.0, 0.0, dec=1, step=1.0)
-        g.addWidget(self.sim_azim, 2, 3)
-
-        g.addWidget(QLabel("θ incidence (°):"), 3, 0, alignment=Qt.AlignRight)
-        self.sim_theta = spin(0.1, 15.0, 2.0, dec=2, step=0.1)
-        g.addWidget(self.sim_theta, 3, 1)
-        g.addWidget(QLabel("Max order:"), 3, 2, alignment=Qt.AlignRight)
-        self.sim_order = QSpinBox()
-        self.sim_order.setRange(1, 12); self.sim_order.setValue(4)
-        self.sim_order.setMinimumWidth(80)
-        self.sim_order.valueChanged.connect(self._mark_sim_dirty)
-        g.addWidget(self.sim_order, 3, 3)
-
-        g.addWidget(QLabel("Scale (px/mm):"), 4, 0, alignment=Qt.AlignRight)
-        self.sim_ppm = QDoubleSpinBox()
-        self.sim_ppm.setRange(0.01, 1000.0); self.sim_ppm.setValue(10.0)
-        self.sim_ppm.setDecimals(3); self.sim_ppm.setMinimumWidth(80)
-        g.addWidget(self.sim_ppm, 4, 1)
-        btn_fit = QPushButton("Scale from streaks")
-        btn_fit.setToolTip(
-            "Match the simulated first-order spacing to the streak spacing\n"
-            "measured on the live pattern, which sets px/mm in one click.")
-        btn_fit.clicked.connect(self._fit_sim_scale)
-        g.addWidget(btn_fit, 4, 2, 1, 2)
-
-        self.btn_pick = QPushButton("Pick shadow-edge origin")
-        self.btn_pick.setCheckable(True)
-        self.btn_pick.setToolTip(
-            "Then click on the image where the direct beam meets the shadow\n"
-            "edge.  All simulated positions are drawn relative to that point.")
-        self.btn_pick.toggled.connect(self._on_pick_toggled)
-        g.addWidget(self.btn_pick, 5, 0, 1, 2)
-        self.sim_origin_label = QLabel("origin: 0.50, 0.75")
-        self.sim_origin_label.setStyleSheet("color:#bdc3c7;")
-        g.addWidget(self.sim_origin_label, 5, 2, 1, 2)
-        self._sim_origin = (0.5, 0.75)
-
-        g.setColumnStretch(1, 1)
-        g.setColumnStretch(3, 1)
-        g.setRowStretch(6, 1)
-        return page
-
     def _build_metrics_group(self):
         met_group = QGroupBox("Growth Metrics")
         met_group.setStyleSheet(
@@ -2027,54 +1848,39 @@ class VRHEED_App(QMainWindow):
         self.osc_label = QLabel("")
         self.osc_label.setStyleSheet("color:#95a5a6;font-size:9pt;")
         self.osc_label.setWordWrap(True)
-        # MME III/V headline, next to the growth rates; shown only while
-        # "MME points" is ticked.  Details are in mme_label below.
+        # Simple MME headline, shown only while "MME" is ticked:
+        # total_time = right bound - left bound of the FFT window;
+        # III/V = total_time / shutter_open_time.
         self.mme_ratio_title = QLabel("III/V:")
         self.mme_ratio_value = QLabel("---")
         self.mme_ratio_value.setStyleSheet(
             "color:#f1c40f;font-weight:bold;font-size:11pt;")
         self.mme_ratio_value.setToolTip(
-            "Metal / active-N flux ratio from the MME shutter cycles in the\n"
-            "selected region: mean of (G - A) / (F - A) ± scatter between\n"
-            "cycles.  Each cycle's value is written in its trough on the plot.")
-        self.mme_cycles_title = QLabel("Cycles:")
-        self.mme_cycles_value = QLabel("---")
-        self.mme_cycles_value.setStyleSheet(
+            "III/V = (FFT window span) / (Shutter open time).")
+        self.mme_total_title = QLabel("Total (s):")
+        self.mme_total_value = QLabel("---")
+        self.mme_total_value.setStyleSheet(
             "color:#f1c40f;font-weight:bold;font-size:11pt;")
+        self.mme_total_value.setToolTip(
+            "Duration between the two bounds of the green FFT selection window.")
         met_grid.addWidget(self.mme_ratio_title, 3, 0)
         met_grid.addWidget(self.mme_ratio_value, 3, 1)
-        met_grid.addWidget(self.mme_cycles_title, 3, 2)
-        met_grid.addWidget(self.mme_cycles_value, 3, 3)
+        met_grid.addWidget(self.mme_total_title, 3, 2)
+        met_grid.addWidget(self.mme_total_value, 3, 3)
         self._mme_headline = (self.mme_ratio_title, self.mme_ratio_value,
-                              self.mme_cycles_title, self.mme_cycles_value)
+                              self.mme_total_title, self.mme_total_value)
         for w in self._mme_headline:
             w.setVisible(False)
 
         met_grid.addWidget(self.osc_label, 4, 0, 1, 4)
-
-        # Third, independent growth-rate method — the only one that carries an
-        # uncertainty, so it is what you quote.
-        self.fit_label = QLabel("")
-        self.fit_label.setStyleSheet("color:#95a5a6;font-size:9pt;")
-        self.fit_label.setWordWrap(True)
-        self.fit_label.setToolTip(
-            "Damped-sine least-squares fit over the selected region.\n"
-            "Reports the rate with its fit uncertainty, the 1/e decay time of\n"
-            "the oscillation amplitude, and the thickness deposited over the\n"
-            "selection.")
-        self.fit_label.setVisible(False)
-        met_grid.addWidget(self.fit_label, 5, 0, 1, 4)
 
         self.mme_label = QLabel("")
         self.mme_label.setStyleSheet("color:#f1c40f;font-size:9pt;")
         self.mme_label.setWordWrap(True)
         self.mme_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.mme_label.setToolTip(
-            "MME shutter-cycle analysis of the selected region.\n"
-            "Times are mean over the complete cycles found; ± is the scatter\n"
-            "between cycles.  III/V = growth time / open time = (G-A)/(F-A),\n"
-            "the metal / active-N flux ratio while the shutter is open if no\n"
-            "metal desorbs.  File > Export MME cycles writes every cycle.")
+            "MME III/V = (window span) / (shutter open time).\n"
+            "Drag the green FFT window bounds to span one MME cycle.")
         self.mme_label.setVisible(False)
         met_grid.addWidget(self.mme_label, 7, 0, 1, 4)
 
@@ -2151,9 +1957,45 @@ class VRHEED_App(QMainWindow):
     # Camera controls
     # -----------------------------------------------------------------------
 
+    def _on_gain_slider(self, v):
+        val = v / 10.0
+        self.gain_spin.blockSignals(True)
+        self.gain_spin.setValue(val)
+        self.gain_spin.blockSignals(False)
+        self._gain_timer.start()
+
+    def _flush_gain(self):
+        self._gain_timer.stop()
+        self._on_gain(self.gain_spin.value())
+
+    def _on_gain_spin(self, v):
+        self.gain_slider.blockSignals(True)
+        self.gain_slider.setValue(int(round(v * 10)))
+        self.gain_slider.blockSignals(False)
+        self._gain_timer.stop()
+        self._on_gain(v)
+
     def _on_gain(self, v):
         if self.cam:
             self.cam.set_gain(v)
+
+    def _on_exp_slider(self, v):
+        val = float(v)
+        self.exp_spin.blockSignals(True)
+        self.exp_spin.setValue(val)
+        self.exp_spin.blockSignals(False)
+        self._exp_timer.start()
+
+    def _flush_exp(self):
+        self._exp_timer.stop()
+        self._on_exp(self.exp_spin.value())
+
+    def _on_exp_spin(self, v):
+        self.exp_slider.blockSignals(True)
+        self.exp_slider.setValue(int(round(v)))
+        self.exp_slider.blockSignals(False)
+        self._exp_timer.stop()
+        self._on_exp(v)
 
     def _on_exp(self, v):
         if self.cam:
@@ -3055,7 +2897,7 @@ class VRHEED_App(QMainWindow):
                     self._fft_dirty
                     or (now - self._last_plot_time) >= PLOT_REFRESH_S):
                 self._update_plots()
-            if self.roi_boxes and (
+            if self.show_slice_cb.isChecked() and self.roi_boxes and (
                     self._slice_dirty
                     or (now - self._last_slice_time) >= SLICE_REFRESH_S):
                 self._update_slice_plot()
@@ -3243,10 +3085,8 @@ class VRHEED_App(QMainWindow):
         self._new_w, self._new_h   = new_w, new_h
         self._frame_w, self._frame_h = fw_full, fh_full
 
-        if self.sim_on_cb.isChecked():
-            self._draw_simulation(final_view)
-
         # ROI overlays (boxes already updated by tracking in _process_frame)
+        show_slice = self.show_slice_cb.isChecked()
         for i, roi in enumerate(self.roi_boxes):
             bx = roi['box']
             # Full-frame normalized → viewport normalized → display px
@@ -3257,11 +3097,12 @@ class VRHEED_App(QMainWindow):
             if i == self.active_roi:
                 cv2.rectangle(final_view, (dx2 - 8, dy2 - 8), (dx2, dy2),
                               (255, 255, 255), -1)
-            # Draggable horizontal slice line
-            sl_y_norm = bx[1] + roi.get('slice_y', 0.5) * (bx[3] - bx[1])
-            _, dsl_y = self._norm_to_disp(bx[0], sl_y_norm)
-            if dy1 <= dsl_y <= dy2:
-                cv2.line(final_view, (dx1, dsl_y), (dx2, dsl_y), color, 1)
+            # Draggable horizontal slice line (only when slice panel is enabled)
+            if show_slice:
+                sl_y_norm = bx[1] + roi.get('slice_y', 0.5) * (bx[3] - bx[1])
+                _, dsl_y = self._norm_to_disp(bx[0], sl_y_norm)
+                if dy1 <= dsl_y <= dy2:
+                    cv2.line(final_view, (dx1, dsl_y), (dx2, dsl_y), color, 1)
 
         if self.temp_box:
             tb = self.temp_box   # temp_box lives in display coords while drawing
@@ -3419,8 +3260,6 @@ class VRHEED_App(QMainWindow):
             self.plot_time.removeItem(self.time_curves.pop(idx))
         for idx in set(self.fft_curves) - current:
             self.plot_fft.removeItem(self.fft_curves.pop(idx))
-        for idx in set(self.deriv_curves) - current:
-            self.plot_deriv.removeItem(self.deriv_curves.pop(idx))
         for idx in set(self.peak_markers) - current:
             self.plot_fft.removeItem(self.peak_markers.pop(idx))
         for idx in set(self._fft_cache) - current:
@@ -3471,24 +3310,7 @@ class VRHEED_App(QMainWindow):
             else:
                 self.time_curves[i].setData(x=t_sec, y=plot_data)
             if i == self._mme_roi_index():
-                self._mme_plotted = (t_sec, plot_data)
                 self._desorb_plotted = (t_sec, plot_data)
-
-            if self.time_deriv_cb.isChecked():
-                # Smoothed dI/dt of the raw values, recomputed with the
-                # spectra (not per frame) and whenever this ROI has none yet.
-                if do_fft or i not in self._deriv_cache:
-                    win_s = (self.desorb_smooth_spin.value()
-                             if self.time_desorb_cb.isChecked()
-                             else self.mme_smooth_spin.value())
-                    sd = va.smooth_derivative(t_sec, data, win_s)
-                    self._deriv_cache[i] = ((sd[0], sd[2]) if sd is not None
-                                            else (t_sec[:0], data[:0]))
-                dt_, dd_ = self._deriv_cache[i]
-                if i not in self.deriv_curves:
-                    self.deriv_curves[i] = self.plot_deriv.plot(x=dt_, y=dd_, pen=pen)
-                else:
-                    self.deriv_curves[i].setData(x=dt_, y=dd_)
 
             if want_fft:
                 if do_fft:
@@ -3551,22 +3373,8 @@ class VRHEED_App(QMainWindow):
         if ylabel != self._last_time_ylabel:
             self._last_time_ylabel = ylabel
             self.plot_time.setLabel('left', ylabel)
-        if self.time_deriv_cb.isChecked():
-            deriv_ylabel = f"d/dt of {ylabel.lower()} (per s)"
-            if deriv_ylabel != self._last_deriv_ylabel:
-                self._last_deriv_ylabel = deriv_ylabel
-                self.plot_deriv.setLabel('left', deriv_ylabel)
 
         y_rescaled = self.time_norm_cb.isChecked() or self.time_bg_cb.isChecked()
-        if self.time_mme_cb.isChecked():
-            prev_mme_key = self._mme_key
-            self._refresh_mme()
-            # Only redraw markers here if _refresh_mme didn't already draw them
-            # AND the y-axis transform (Normalize / Subtract BG) or force
-            # requires repositioning them.
-            if self._mme_key == prev_mme_key and (force or (do_fft and y_rescaled)):
-                self._draw_mme_markers()
-
         if self.time_desorb_cb.isChecked():
             prev_desorb_key = self._desorb_key
             self._refresh_desorb()
@@ -3599,23 +3407,14 @@ class VRHEED_App(QMainWindow):
             for k in ('mls', 'angs', 'nmmin', 'umhr', 'period'):
                 self.metric_labels[k].setText("---")
 
-        # Peak counting and (when enabled) the damped-sine fit walk the whole
-        # selection.  Twice a second is faster than the numbers change and keeps
-        # the frame loop cheap; the nonlinear damped-sine fit is opt-in via
-        # sine_fit_cb because it can stall on non-oscillatory traces.
+        # Peak counting walks the selection; twice a second is faster than the
+        # numbers change and keeps the frame loop cheap.
         now = time.monotonic()
         if now - self._last_stat_time > 0.5:
             self._last_stat_time = now
             self._stat_cache = va.oscillation_stats(
                 sub_t, sub_v, fmin=self.fmin_spin.value(),
                 fmax=self.fmax_spin.value())
-            if self.sine_fit_cb.isChecked():
-                self._fit_cache = va.damped_sine_fit(
-                    sub_t, sub_v, f0=rate if rate > 0 else None,
-                    fmin=self.fmin_spin.value(), fmax=self.fmax_spin.value())
-                self._update_fit_label(sub_t)
-            else:
-                self._fit_cache = {}
 
         st = self._stat_cache
         if st:
@@ -3644,26 +3443,6 @@ class VRHEED_App(QMainWindow):
         else:
             self.osc_note.setText("")
 
-    def _update_fit_label(self, sub_t):
-        fit = self._fit_cache
-        if not fit:
-            self.fit_label.setText("damped-sine fit: needs ~2 clean oscillations")
-            return
-        rate, err = fit['rate_hz'], fit['rate_err_hz']
-        # Thickness deposited over the selection, from the fitted rate.
-        duration = float(sub_t[-1] - sub_t[0]) if len(sub_t) > 1 else 0.0
-        thickness = rate * duration * self.ml_spin.value()
-        err_txt = f" ± {err:.4f}" if np.isfinite(err) else ""
-        # A decay far longer than the window is not a measurement of anything;
-        # the fit has simply run to its bound.
-        tau = fit['tau_s']
-        tau_txt = (f"τ = {tau:.1f} s" if duration > 0 and tau < 10 * duration
-                   else "no decay resolved")
-        self.fit_label.setText(
-            f"damped-sine fit: {rate:.4f}{err_txt} Hz · {tau_txt} "
-            f"· R² = {fit['r2']:.3f} · {thickness:.1f} Å over "
-            f"{duration:.0f} s ({fit['n_periods']:.1f} periods)")
-
     def _on_fft_toggled(self, on):
         self.fft_pane.setVisible(on)
         if on:
@@ -3672,25 +3451,31 @@ class VRHEED_App(QMainWindow):
             if self.histories:
                 self._update_plots(force=True)
 
-    def _on_sine_fit_toggled(self, on):
-        self.fit_label.setVisible(on)
-        if not on:
-            self._fit_cache = {}
-            self.fit_label.setText("")
-            return
-        self._fft_dirty = True
-        self._last_stat_time = 0.0
-        if self.histories:
-            self._update_plots(force=True)
+    def _on_slice_toggled(self, on):
+        for w in (self.show_slice_cb, self.act_show_slice):
+            if w.isChecked() != on:
+                w.blockSignals(True)
+                w.setChecked(on)
+                w.blockSignals(False)
+        self.slice_container.setVisible(on)
+        if on:
+            sizes = self.left_splitter.sizes()
+            total = max(sum(sizes), 400)
+            if sizes[1] < 120:
+                slice_h = max(180, int(total * 0.22))
+                self.left_splitter.setSizes([total - slice_h, slice_h])
+            self._slice_dirty = True
+            if self.roi_boxes and self._last_meas_frame is not None:
+                self._update_slice_plot(force=True)
 
     def _on_region_changed(self):
         # Store in absolute seconds; per-ROI sample indices are computed in
         # _update_plots against each ROI's own timestamps.  Debounce the
-        # heavy FFT/stat/fit recompute so dragging the region stays fluid.
+        # heavy FFT/stat recompute so dragging the region stays fluid.
         lo, hi = self.region.getRegion()
         self.selected_range = (lo, hi)
-        self.deriv_region.setRegion((lo, hi))
-        self._schedule_mme()
+        if self.time_mme_cb.isChecked():
+            self._update_simple_mme()
         self._schedule_desorb()
         self._fft_dirty = True
         if self.histories:
@@ -3701,105 +3486,17 @@ class VRHEED_App(QMainWindow):
             self._update_plots(force=True)
 
     # -----------------------------------------------------------------------
-    # MME shutter-cycle analysis
+    # Simple MME III/V calculator
     # -----------------------------------------------------------------------
 
     def _mme_roi_index(self):
-        """The ROI the metric panel (and so the MME analysis) follows."""
+        """The ROI the metric panel (and Desorb analysis) follows."""
         if 0 <= self.active_roi < len(self.roi_boxes):
             return self.active_roi
         return 0 if self.histories else None
 
-    def _on_deriv_toggled(self, on):
-        self.plot_deriv.setVisible(on)
-        if on:
-            # Give the new panel a fair share instead of a sliver.
-            # Three plots need roughly 500 px; take it from the scrolling
-            # controls pane if the plots have less, leaving it >= 150 px.
-            d = self.dash_splitter.sizes()
-            want = 500
-            if d[1] < want and sum(d) > 0:
-                plots = min(want, max(sum(d) - 150, d[1]))
-                self.dash_splitter.setSizes([sum(d) - plots, plots])
-            sizes = self.plot_splitter.sizes()
-            total = max(sum(sizes), 300)
-            self.plot_splitter.setSizes(
-                [int(total * 0.45), int(total * 0.35), int(total * 0.20)])
-        if not on:
-            for c in self.deriv_curves.values():
-                self.plot_deriv.removeItem(c)
-            self.deriv_curves.clear()
-        self._deriv_cache = {}
-        self._fft_dirty = True
-        if self.histories:
-            self._update_plots(force=True)
-            self.plot_deriv.enableAutoRange(axis='y')
-            if self.time_mme_cb.isChecked():
-                self._draw_mme_markers()
-            if self.time_desorb_cb.isChecked():
-                self._draw_desorb_markers()
-
-    def _on_mme_toggled(self, on):
-        if on and self.time_desorb_cb.isChecked():
-            self.time_desorb_cb.setChecked(False)
-        self.mme_label.setVisible(on)
-        for w in self._mme_headline:
-            w.setVisible(on)
-        if not on:
-            self._reset_mme()
-            return
-        self._schedule_mme()
-
-    def _on_mme_param_changed(self, *_):
-        # Two-way sync: keep Ga open (s) on the Desorb tab aligned with MME's
-        # recipe Shutter open (s) whenever a single duration is set.
-        if (not self._syncing_open and not self._updating_preset
-                and hasattr(self, 'desorb_open_edit')):
-            self._syncing_open = True
-            try:
-                v = self.mme_open_spin.value()
-                self.desorb_open_edit.setText("" if v <= 0.0 else f"{v:g}")
-            finally:
-                self._syncing_open = False
-        # dI/dt uses the same window, so redraw it too.
-        self._deriv_cache = {}
-        self._fft_dirty = True
-        self._schedule_mme()
-        self._schedule_desorb()
-
-    def _schedule_mme(self):
-        """Recompute shortly after the selection/settings stop changing.
-
-        A drag fires sigRegionChanged for every pixel; recomputing on each
-        would stall the UI, and relying on the periodic refresh would leave
-        the result stale while paused.  The single-shot timer restarts on
-        every change and fires once things settle.
-        """
-        self._mme_key = None
-        timer = getattr(self, '_mme_timer', None)
-        if timer is not None and self.time_mme_cb.isChecked():
-            timer.start()
-
-    def _reset_mme(self):
-        self._mme_result = {}
-        self._mme_key = None
-        self._mme_plotted = None
-        self._clear_mme_markers()
-        if hasattr(self, 'mme_label'):
-            self.mme_label.setText("")
-            self._set_mme_headline("---", "---")
-
-    def _clear_mme_markers(self):
-        for plot, item in self._mme_items:
-            plot.removeItem(item)
-        self._mme_items = []
-
     def _mme_selection(self, i):
-        """(t, v) of ROI ``i`` inside the selected region, or None.
-
-        Unlike the FFT path this never falls back to the whole trace: a cycle
-        analysis of data the user did not select would be a wrong answer.
-        """
+        """(t, v) of ROI ``i`` inside the selected region, or None."""
         if i is None or i not in self.histories:
             return None
         t_buf, v_buf = self.times[i], self.histories[i]
@@ -3816,290 +3513,53 @@ class VRHEED_App(QMainWindow):
             t, v = t[a:b], v[a:b]
         return (t, v) if t.size >= 16 else None
 
-    def _mme_desorb_context(self):
-        """Optional (flux_n_mls, flux_des_mls, flux_al_mls, open_al_s, flux_ga_mls)."""
-        fga = self._desorb_flux_mls()
-        fn = self._to_mls(self.desorb_flux_n_spin.value())
-        fal = self._to_mls(self.desorb_flux_al_spin.value())
-        oal = self.desorb_open_al_spin.value()
-        tsub = self.mme_tsub_spin.value()
-        fn_arg = fn if fn > 0.0 else None
-        fal_arg = fal if fal > 0.0 else None
-        oal_arg = oal if oal > 0.0 else None
-        fdes_arg = None
-        if fn_arg is not None and tsub > 0.0:
-            fd = va.arrhenius_rate(
-                tsub, ea_eV=self.desorb_ea_spin.value(),
-                tref_C=self.desorb_tref_spin.value(),
-                rref_mls=self.desorb_rref_spin.value())
-            if np.isfinite(fd) and fd >= 0.0:
-                fdes_arg = fd
-        return fn_arg, fdes_arg, fal_arg, oal_arg, fga
-
-    def _mme_params(self):
-        op = self.mme_open_spin.value()
-        fn, fd, fal, oal, fga = self._mme_desorb_context()
-        return (self.mme_smooth_spin.value(), (op if op > 0 else None),
-                round(fn or 0.0, 8),
-                round(fd, 8) if fd is not None else None,
-                round(fal or 0.0, 8),
-                round(oal or 0.0, 6),
-                round(fga or 0.0, 8))
-
-    def _compute_mme(self, i):
-        sel = self._mme_selection(i)
-        if sel is None:
-            return None
-        smooth, op, *_ = self._mme_params()
-        fn, fd, fal, oal, fga = self._mme_desorb_context()
-        return va.mme_cycles(sel[0], sel[1], smooth_s=smooth, open_s=op,
-                             flux_n_mls=fn, flux_des_mls=fd,
-                             flux_al_mls=fal, open_al_s=oal,
-                             flux_ga_mls=fga)
-
-    def _refresh_mme(self, force=False):
-        if not self.time_mme_cb.isChecked():
-            return
-        i = self._mme_roi_index()
-        if i is None:
+    def _on_mme_toggled(self, on):
+        if on and self.time_desorb_cb.isChecked():
+            self.time_desorb_cb.setChecked(False)
+        self.mme_label.setVisible(on)
+        for w in self._mme_headline:
+            w.setVisible(on)
+        if not on:
             self._reset_mme()
             return
-        # The last timestamp, not the sample count: once the history deque is
-        # full its length stops changing while new cycles keep arriving.
-        tt = self.times.get(i)
-        last_t = tt[-1] if tt else None
-        key = (i, self.selected_range, self._mme_params(), last_t)
-        now = time.monotonic()
-        if not force and (key == self._mme_key
-                          or now - self._mme_last_time < MME_REFRESH_S):
-            return
-        self._mme_key = key
-        self._mme_last_time = now
-        metric = (self.roi_boxes[i].get('metric', 'mean')
-                  if i < len(self.roi_boxes) else 'mean')
-        res = self._compute_mme(i)
-        self._mme_result = res or {}
-        self._update_mme_label(i, res, metric)
-        self._draw_mme_markers()
+        self._update_simple_mme()
 
-    def _set_mme_headline(self, ratio, cycles):
-        self.mme_ratio_value.setText(ratio)
-        self.mme_cycles_value.setText(cycles)
+    def _on_mme_param_changed(self, *_):
+        if (not self._syncing_open and not self._updating_preset
+                and hasattr(self, 'desorb_open_edit')):
+            self._syncing_open = True
+            try:
+                v = self.mme_open_spin.value()
+                self.desorb_open_edit.setText(f"{v:g}")
+            finally:
+                self._syncing_open = False
+        if self.time_mme_cb.isChecked():
+            self._update_simple_mme()
+        self._schedule_desorb()
 
-    def _update_mme_label(self, i, res, metric):
-        if metric not in ('mean', 'max', 'min', 'sum'):
-            note = (f"MME: ROI {i} is tracking "
-                    f"{ROI_METRIC_LABEL[metric].lower()}, not intensity; "
-                    f"the points below may not mean anything.  ")
-        else:
-            note = "MME: "
-        if not res or not res.get('cycles'):
-            self._set_mme_headline("---", "0")
-        if res is None:
-            self.mme_label.setText(note + "select at least one whole shutter cycle.")
-            return
-        if not res or not res.get('cycles'):
-            skipped = len(res.get('skipped', [])) if res else 0
-            extra = f" ({skipped} partial)" if skipped else ""
+    def _update_simple_mme(self):
+        """Total time = FFT window span (hi - lo); III/V = total / shutter open."""
+        lo, hi = self.region.getRegion()
+        total_s = max(0.0, float(hi) - float(lo))
+        open_s = float(self.mme_open_spin.value())
+        if total_s <= 0.0 or open_s <= 0.0:
+            self.mme_ratio_value.setText("---")
+            self.mme_total_value.setText("---")
             self.mme_label.setText(
-                note + f"no complete cycle in the selection{extra}.  Each needs "
-                f"a dead-time plateau before A and after G.")
+                "MME: drag the green window bounds across one MME cycle.")
             return
-
-        def pm(key):
-            v = np.array([c[key] for c in res['cycles']], dtype=np.float64)
-            v = v[np.isfinite(v)]
-            if v.size == 0:
-                return "---"
-            return (f"{v.mean():.2f} ± {v.std():.2f} s" if v.size > 1
-                    else f"{v.mean():.2f} s")
-
-        n, nrej = res['n'], res['n_rejected']
-        has_corr = np.isfinite(res.get('ratio_true_mean', float('nan')))
-        if n and has_corr:
-            rt_m = res['ratio_true_mean']
-            rt_s = res['ratio_true_std']
-            head = f"{rt_m:.3f} ± {rt_s:.3f}" if n > 1 else f"{rt_m:.3f}"
-            df_pct = 100.0 * res.get('desorbed_frac', 0.0)
-            fga_on = self._desorb_flux_mls() > 0.0
-            fal_on = self._to_mls(self.desorb_flux_al_spin.value()) > 0.0
-            sp_mme = ("Al" if (fal_on and not fga_on)
-                      else "Ga" if fga_on else "III")
-            r = (f"III/V (supplied) = {head} "
-                 f"(apparent {res['ratio_mean']:.3f}, "
-                 f"{df_pct:.0f}% {sp_mme} desorbed @ "
-                 f"{self.mme_tsub_spin.value():.1f} °C)")
-        elif n:
-            r = (f"III/V = {res['ratio_mean']:.3f} ± {res['ratio_std']:.3f}"
-                 if n > 1 else f"III/V = {res['ratio_mean']:.3f}")
-            head = (f"{res['ratio_mean']:.3f} ± {res['ratio_std']:.3f}"
-                    if n > 1 else f"{res['ratio_mean']:.3f}")
-        else:
-            r = "III/V unresolved"
-            head = "unresolved"
-        if np.isfinite(res.get('x_al_mean', float('nan'))):
-            r += f" · x_Al = {res['x_al_mean']:.3f}"
-        rej = f", {nrej} unresolved" if nrej else ""
-        self._set_mme_headline(head, f"{n}" + (f" (+{nrej} ?)" if nrej else ""))
-        method = ("A from recipe" if res['method'] == 'recipe'
-                  else "A detected")
+        ratio = total_s / open_s
+        self.mme_ratio_value.setText(f"{ratio:.3f}")
+        self.mme_total_value.setText(f"{total_s:.2f} s")
         self.mme_label.setText(
-            f"{note}{n} cycle{'s' if n != 1 else ''}{rej} · {r} · "
-            f"open {pm('t_open')} · consumption "
-            f"{pm('t_cons')} · dead {pm('t_dead')}"
-            f" · {method}")
+            f"MME: total {total_s:.2f} s ({lo:.2f}–{hi:.2f} s) "
+            f"/ open {open_s:.2f} s  →  III/V = {ratio:.3f}")
 
-    def _draw_mme_markers(self):
-        """Place the A/B/F/G markers on the curve as it is drawn now.
-
-        Re-run every redraw: the y values are interpolated from whatever is
-        plotted (normalized, background-subtracted or dI/dt), and Normalize
-        rescales the trace every frame during acquisition.
-        """
-        self._clear_mme_markers()
-        res = self._mme_result
-        if not res or not res.get('cycles'):
-            return
-        targets = [(self.plot_time, getattr(self, '_mme_plotted', None),
-                    self.time_logy_cb.isChecked())]
-        if self.time_deriv_cb.isChecked():
-            targets.append((self.plot_deriv,
-                            self._deriv_cache.get(self._mme_roi_index()), False))
-        cycles = res['cycles']
-        label = len(cycles) <= 30
-        for plot, plotted, log_y in targets:
-            if plotted is None:
-                continue
-            pt, py = (np.asarray(a, dtype=np.float64) for a in plotted)
-            if pt.size < 2:
-                continue
-            for key, (symbol, color) in MME_POINT_STYLE.items():
-                xs = np.array([c[key] for c in cycles if np.isfinite(c[key])
-                               and not (key == 'B' and c['B'] == c['A'])])
-                if xs.size == 0:
-                    continue
-                ys = np.interp(xs, pt, py)
-                if log_y:
-                    keep = ys > 0
-                    xs, ys = xs[keep], ys[keep]
-                item = pg.PlotDataItem(xs, ys, pen=None, symbol=symbol,
-                                       symbolSize=10,
-                                       symbolPen=pg.mkPen('w', width=1),
-                                       symbolBrush=pg.mkBrush(*color))
-                item.setZValue(20)
-                plot.addItem(item)
-                self._mme_items.append((plot, item))
-                if label:
-                    for x, y in zip(xs, ys):
-                        txt = pg.TextItem(key, color=color, anchor=(0.5, 1.3))
-                        # TextItem is placed in view coordinates, which are
-                        # log10(y) on a log axis.
-                        txt.setPos(float(x),
-                                   float(np.log10(y)) if log_y else float(y))
-                        txt.setZValue(21)
-                        plot.addItem(txt)
-                        self._mme_items.append((plot, txt))
-            if label and plot is self.plot_time:
-                self._draw_mme_ratios(plot, cycles, pt, py, log_y)
-
-    def _draw_mme_ratios(self, plot, cycles, pt, py, log_y):
-        """Write each cycle's III/V in its trough, just above the F letter.
-
-        Below F would fall outside the auto-ranged view, and the dip is the
-        one place the trace leaves empty.  Two short lines keep it narrower
-        than a cycle.  A cycle whose ratio was rejected (too uncertain) says
-        so, so the count in Growth Metrics can be matched to the plot.
-        """
-        for c in cycles:
-            x = c['F']
-            if not np.isfinite(x):
-                continue
-            y = float(np.interp(x, pt, py))
-            if log_y:
-                if y <= 0:
-                    continue
-                y = float(np.log10(y))
-            # No ± here: with it a label is wider than a 20 s cycle on a
-            # normal-width plot.  The error is in the export.
-            rt = c.get('ratio_true', float('nan'))
-            r = rt if np.isfinite(rt) else c['ratio']
-            if np.isfinite(r):
-                s = f"III/V\n{r:.2f}"
-                color = MME_RATIO_COLOR
-            else:
-                s = "III/V\n?"
-                color = (150, 150, 150)
-            # Bottom of this two-line item just above the one-line F letter
-            # (anchored at 1.3 of its own height).
-            txt = pg.TextItem(s, color=color, anchor=(0.5, 1.75))
-            txt.setPos(float(x), y)
-            txt.setZValue(21)
-            plot.addItem(txt)
-            self._mme_items.append((plot, txt))
-
-    def _export_mme(self, path=None):
-        i = self._mme_roi_index()
-        res = self._compute_mme(i) if i is not None else None
-        if not res or not res.get('cycles'):
-            QMessageBox.information(
-                self, "Export MME cycles",
-                "No complete MME shutter cycle in the selected region of the "
-                "active ROI.\n\nSelect one or more whole cycles, each with a "
-                "dead-time plateau before the shutter opens and after the "
-                "recovery.")
-            return
-        path = self._path_arg(path)
-        if path is None:
-            default_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_MME.csv")
-            path, _ = QFileDialog.getSaveFileName(
-                self, "Export MME cycles", self._dialog_path(default_name),
-                "CSV (*.csv)")
-            if not path:
-                return
-        self._remember_dir(path)
-        smooth, op, *_ = self._mme_params()
-        lo, hi = self.selected_range
-        cols = ['A', 'A_err', 'B', 'F', 'F_err', 'G', 'G_err', 't_open',
-                't_open_al', 't_cons', 't_growth', 't_dead', 'ratio',
-                'ratio_err', 'ratio_true', 'ratio_true_err', 'x_al', 'P', 'I_F']
-        with open(path, 'w', newline='') as f:
-            f.write("# VRHEED MME shutter-cycle export\n")
-            for key, val in self._collect_metadata():
-                f.write(f"# {key}: {val}\n")
-            f.write(f"# ROI: {i}\n")
-            f.write(f"# selection_s: {lo:.4f} to {hi:.4f}\n" if hi > lo
-                    else "# selection_s: whole trace\n")
-            f.write(f"# smoothing_s (effective): {res['smooth_s']:.4f}\n")
-            f.write(f"# A: {'recipe, open time ' + format(op, 'g') + ' s' if op else 'detected'}\n")
-            if np.isfinite(res.get('flux_des_mls', float('nan'))):
-                f.write(f"# mme_T_sub_C: {self.mme_tsub_spin.value():.2f}\n")
-                f.write(f"# mme_Phi_N_ML_per_s: {res['flux_n_mls']:.5f}\n")
-                f.write(f"# mme_Phi_des_ML_per_s: {res['flux_des_mls']:.5f}\n")
-                f.write(f"# mme_desorbed_fraction: {res['desorbed_frac']:.4f}\n")
-            f.write("# Times in seconds on the ROI timeline; *_err are 1-sigma\n"
-                    "# from the hinge fits.  ratio = (G - A) / (F - A) is the\n"
-                    "# apparent RHEED III/V; ratio_true corrects for Ga desorption.\n"
-                    "# P plateau and I_F trough levels are in the ROI's units.\n")
-            f.write(f"# summary: n={res['n']} unresolved={res['n_rejected']} "
-                    f"ratio_mean={res['ratio_mean']:.5g} "
-                    f"ratio_std={res['ratio_std']:.5g}")
-            if np.isfinite(res.get('ratio_true_mean', float('nan'))):
-                f.write(f" ratio_true_mean={res['ratio_true_mean']:.5g}")
-            if np.isfinite(res.get('x_al_mean', float('nan'))):
-                f.write(f" x_al_mean={res['x_al_mean']:.5g}")
-            f.write("\n")
-            for t_s, why in res.get('skipped', []):
-                f.write(f"# skipped trough at {t_s:.3f} s: {why}\n")
-            f.write("#\n")
-            w = csv.writer(f)
-            w.writerow(['cycle'] + cols + ['note'])
-            for k, c in enumerate(res['cycles']):
-                w.writerow([k] + [f"{c[key]:.5f}" if np.isfinite(c[key]) else ''
-                                  for key in cols] + [c['note']])
-        self.statusBar().showMessage(
-            f"Saved {len(res['cycles'])} MME cycle"
-            f"{'s' if len(res['cycles']) != 1 else ''} → "
-            f"{os.path.basename(path)}", 6000)
+    def _reset_mme(self):
+        if hasattr(self, 'mme_label'):
+            self.mme_label.setText("")
+            self.mme_ratio_value.setText("---")
+            self.mme_total_value.setText("---")
 
     # -----------------------------------------------------------------------
     # Ga desorption & substrate-temperature thermometry
@@ -4111,7 +3571,6 @@ class VRHEED_App(QMainWindow):
         self.desorb_label.setVisible(on)
         for w in self._desorb_headline:
             w.setVisible(on)
-        self._deriv_cache = {}
         self._fft_dirty = True
         if not on:
             self._reset_desorb()
@@ -4133,14 +3592,12 @@ class VRHEED_App(QMainWindow):
         self._on_desorb_param_changed()
 
     def _on_desorb_unit_changed(self, *_):
-        self._schedule_mme()
         self._on_desorb_param_changed()
 
     def _on_coupled_flux_changed(self, *_):
         flux_mode = (self.desorb_mode_combo.currentData() == 'flux')
         self.desorb_open_al_spin.setEnabled(
             flux_mode and self.desorb_flux_al_spin.value() > 0.0)
-        self._schedule_mme()
         self._on_desorb_param_changed()
 
     def _on_desorb_open_changed(self, *_):
@@ -4151,30 +3608,15 @@ class VRHEED_App(QMainWindow):
                 parsed = va.parse_open_times(txt)
             except ValueError:
                 parsed = 'invalid'
-            if parsed is None or isinstance(parsed, float):
+            if isinstance(parsed, float) and parsed > 0.0:
                 self._syncing_open = True
                 try:
-                    self.mme_open_spin.setValue(0.0 if parsed is None else parsed)
+                    self.mme_open_spin.setValue(parsed)
                 finally:
                     self._syncing_open = False
-                self._schedule_mme()
+                if self.time_mme_cb.isChecked():
+                    self._update_simple_mme()
         self._on_desorb_param_changed()
-
-    def _copy_desorb_temp_to_mme(self):
-        i = self._mme_roi_index()
-        res, err_msg = self._compute_desorb(i) if i is not None else (None, None)
-        tc = res.get('headline_temp_C', float('nan')) if res else float('nan')
-        if not np.isfinite(tc):
-            why = f"\n\n({err_msg})" if err_msg else ""
-            QMessageBox.information(
-                self, "Copy T_sub to MME",
-                "No resolved Ga-desorption temperature in the active selection."
-                f"\n\nMeasure a Ga desorption trace first.{why}")
-            return
-        self.mme_tsub_spin.setValue(round(float(tc), 1))
-        self.statusBar().showMessage(
-            f"MME T_sub set to {tc:.1f} °C — 'MME points' will correct III/N "
-            "for Ga desorption whenever Φ_N > 0.", 6000)
 
     def _on_desorb_preset_changed(self, *_):
         if self._updating_preset:
@@ -4208,12 +3650,10 @@ class VRHEED_App(QMainWindow):
                     self.desorb_preset_combo.setCurrentIndex(ci)
                 finally:
                     self._updating_preset = False
-        self._schedule_mme()
         self._on_desorb_param_changed()
 
     def _on_desorb_param_changed(self, *_):
         if self.time_desorb_cb.isChecked():
-            self._deriv_cache = {}
             self._fft_dirty = True
         self._schedule_desorb()
 
@@ -4506,9 +3946,6 @@ class VRHEED_App(QMainWindow):
             return
         targets = [(self.plot_time, getattr(self, '_desorb_plotted', None),
                     self.time_logy_cb.isChecked())]
-        if self.time_deriv_cb.isChecked():
-            targets.append((self.plot_deriv,
-                            self._deriv_cache.get(self._mme_roi_index()), False))
         pulses = res['pulses']
         label = len(pulses) <= 30
         for plot, plotted, log_y in targets:
@@ -4703,11 +4140,6 @@ class VRHEED_App(QMainWindow):
     def _on_mouse_down(self, x, y, button):
         nx, ny = self._disp_to_norm(x, y)
 
-        if self._pick_origin and button == Qt.LeftButton:
-            self._set_sim_origin(nx, ny)
-            self.btn_pick.setChecked(False)
-            return
-
         if button == Qt.RightButton:
             for i, roi in enumerate(self.roi_boxes):
                 bx = roi['box']
@@ -4717,6 +4149,7 @@ class VRHEED_App(QMainWindow):
 
         self.start_mouse = (x, y)
         self.active_roi  = -1
+        show_slice = self.show_slice_cb.isChecked()
         for i, roi in enumerate(self.roi_boxes):
             bx = roi['box']
             # Resize handle: check bottom-right corner in display coords
@@ -4724,12 +4157,13 @@ class VRHEED_App(QMainWindow):
             if abs(x - dx2) < 15 and abs(y - dy2) < 15:
                 self.active_roi, self.drag_mode = i, 'resize'
                 self._sync_metric_combo(); return
-            # Slice line hit-test — must come before 'move'
-            sl_y_norm = bx[1] + roi.get('slice_y', 0.5) * (bx[3] - bx[1])
-            _, dsl_y = self._norm_to_disp(bx[0], sl_y_norm)
-            if bx[0] < nx < bx[2] and abs(y - dsl_y) < 8:
-                self.active_roi, self.drag_mode = i, 'slice_line'
-                self._sync_metric_combo(); return
+            # Slice line hit-test — only active when horizontal slice is shown
+            if show_slice:
+                sl_y_norm = bx[1] + roi.get('slice_y', 0.5) * (bx[3] - bx[1])
+                _, dsl_y = self._norm_to_disp(bx[0], sl_y_norm)
+                if bx[0] < nx < bx[2] and abs(y - dsl_y) < 8:
+                    self.active_roi, self.drag_mode = i, 'slice_line'
+                    self._sync_metric_combo(); return
             if bx[0] < nx < bx[2] and bx[1] < ny < bx[3]:
                 self.active_roi, self.drag_mode = i, 'move'
                 self._sync_metric_combo(); return
@@ -4775,7 +4209,7 @@ class VRHEED_App(QMainWindow):
         self.drag_mode, self.temp_box = None, None
         if moved:
             self._slice_dirty = True
-            if self.roi_boxes and self._last_meas_frame is not None:
+            if self.show_slice_cb.isChecked() and self.roi_boxes and self._last_meas_frame is not None:
                 self._update_slice_plot(force=True)
 
     def _add_roi(self, box, slice_y=0.5, metric=None, track=None):
@@ -4805,7 +4239,6 @@ class VRHEED_App(QMainWindow):
         their last selection, which is what a new ROI will inherit.
         """
         self._fft_dirty = True
-        self._schedule_mme()
         self._schedule_desorb()
         # The peak-count and damped-sine lines have their own 0.5 s throttle
         # (_update_metric_panel); without this they keep showing the previous
@@ -4843,8 +4276,6 @@ class VRHEED_App(QMainWindow):
         self.histories[self.active_roi].clear()
         self.times[self.active_roi].clear()
         self._fft_cache.pop(self.active_roi, None)
-        self._deriv_cache.pop(self.active_roi, None)
-        self._reset_mme()
         self._reset_desorb()
         self._fft_dirty = True
         self.statusBar().showMessage(
@@ -4892,8 +4323,6 @@ class VRHEED_App(QMainWindow):
         # now attached to the wrong ROI.
         self._roi_cache = {}
         self._fft_cache = {}
-        self._deriv_cache = {}
-        self._reset_mme()
         self._reset_desorb()
         self.active_roi = -1
         self._sync_metric_combo()
@@ -4903,14 +4332,10 @@ class VRHEED_App(QMainWindow):
     def _clear_rois(self):
         self.roi_boxes = []; self.histories = {}; self.times = {}
         self.active_roi = -1; self._roi_cache = {}; self._fft_cache = {}
-        self._deriv_cache = {}
-        self._reset_mme()
         self._reset_desorb()
         self._fft_dirty = True
         for c in list(self.time_curves.values()): self.plot_time.removeItem(c)
         for c in list(self.fft_curves.values()):  self.plot_fft.removeItem(c)
-        for c in list(self.deriv_curves.values()): self.plot_deriv.removeItem(c)
-        self.deriv_curves.clear()
         for c in list(self.peak_markers.values()): self.plot_fft.removeItem(c)
         for c in list(self.slice_curves.values()): self.plot_slice.removeItem(c)
         for d in list(self.fwhm_items.values()):
@@ -4988,6 +4413,8 @@ class VRHEED_App(QMainWindow):
     # -----------------------------------------------------------------------
 
     def _update_slice_plot(self, force=False):
+        if not self.show_slice_cb.isChecked():
+            return
         now = time.monotonic()
         if not force and not self._slice_dirty and (
                 now - self._last_slice_time) < SLICE_REFRESH_S:
@@ -5169,93 +4596,6 @@ class VRHEED_App(QMainWindow):
     # Kinematic simulation overlay
     # -----------------------------------------------------------------------
 
-    def _mark_sim_dirty(self, *_):
-        self._sim_dirty = True
-
-    def _set_sim_origin(self, nx, ny):
-        """Shadow-edge origin in normalized frame coords, with its readout."""
-        self._sim_origin = (min(max(float(nx), 0.0), 1.0),
-                            min(max(float(ny), 0.0), 1.0))
-        self.sim_origin_label.setText(
-            f"origin: {self._sim_origin[0]:.3f}, {self._sim_origin[1]:.3f}")
-
-    def _on_pick_toggled(self, on):
-        self._pick_origin = on
-        if on:
-            self.statusBar().showMessage(
-                "Click on the image where the beam axis meets the shadow edge.",
-                0)
-        else:
-            self.statusBar().clearMessage()
-
-    def _sim_data(self):
-        if self._sim_dirty or not self._sim_pattern:
-            try:
-                self._sim_pattern = va.simulate_pattern(
-                    self.sim_a.value(), self.sim_b.value(), self.sim_gamma.value(),
-                    self.sim_azim.value(), self.energy_spin.value(),
-                    self.sim_theta.value(), self.dist_spin.value(),
-                    hk_max=self.sim_order.value())
-            except Exception:
-                self._sim_pattern = []
-            self._sim_dirty = False
-        return self._sim_pattern
-
-    def _fit_sim_scale(self):
-        """Set px/mm so the simulated first order matches the measured streaks."""
-        if not np.isfinite(self._last_spacing_px):
-            QMessageBox.information(
-                self, "Scale from streaks",
-                "Measure a streak spacing first (tick “Mark streaks”).")
-            return
-        pat = self._sim_data()
-        firsts = [abs(p['x_mm']) for p in pat
-                  if abs(p['h']) == 1 and p['k'] == 0 and abs(p['x_mm']) > 1e-9]
-        if not firsts:
-            QMessageBox.information(self, "Scale from streaks",
-                                    "The simulation has no first-order streak.")
-            return
-        self.sim_ppm.setValue(self._last_spacing_px / min(firsts))
-        self.statusBar().showMessage(
-            f"Overlay scale set to {self.sim_ppm.value():.3f} px/mm.", 5000)
-
-    def _draw_simulation(self, view):
-        pat = self._sim_data()
-        if not pat:
-            return
-        ppm = self.sim_ppm.value()
-        ox, oy = self._sim_origin
-        fw, fh = max(self._frame_w, 1), max(self._frame_h, 1)
-
-        # Shadow edge
-        _, ey = self._norm_to_disp(ox, oy)
-        cv2.line(view, (0, ey), (view.shape[1], ey), (120, 120, 120), 1)
-
-        # Laue arcs
-        for r_mm in va.laue_radii_mm(pat, tol_mm=max(0.2, 2.0 / max(ppm, 1e-6))):
-            rx = int(r_mm * ppm / fw * self._new_w * (1.0 / max(self._vp_w, 1e-9)))
-            ry = int(r_mm * ppm / fh * self._new_h * (1.0 / max(self._vp_h, 1e-9)))
-            ex, _ = self._norm_to_disp(ox, oy)
-            if 2 < rx < 8000 and 2 < ry < 8000:
-                cv2.ellipse(view, (ex, ey), (rx, ry), 0, 180, 360,
-                            (90, 90, 90), 1)
-
-        for p in pat:
-            nx = ox + p['x_mm'] * ppm / fw
-            ny = oy - p['y_mm'] * ppm / fh
-            if not (-0.2 < nx < 1.2 and -0.2 < ny < 1.2):
-                continue
-            dx, dy = self._norm_to_disp(nx, ny)
-            if p['specular']:
-                cv2.circle(view, (dx, dy), 7, (255, 255, 255), 2)
-                cv2.putText(view, "00", (dx + 9, dy - 6),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
-            else:
-                cv2.circle(view, (dx, dy), 4, (0, 255, 200), 1)
-                if abs(p['h']) <= 1 and abs(p['k']) <= 1:
-                    cv2.putText(view, f"{p['h']}{p['k']}", (dx + 6, dy - 5),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 200), 1)
-
     # -----------------------------------------------------------------------
     # History helpers
     # -----------------------------------------------------------------------
@@ -5359,12 +4699,6 @@ class VRHEED_App(QMainWindow):
     # Session / CSV
     # -----------------------------------------------------------------------
 
-    # Simulate-tab spin boxes by their session/settings key.
-    def _sim_spins(self):
-        return (('a', self.sim_a), ('b', self.sim_b), ('gamma', self.sim_gamma),
-                ('azimuth', self.sim_azim), ('theta', self.sim_theta),
-                ('ppm', self.sim_ppm))
-
     def _save_session(self, path=None):
         path = self._path_arg(path)
         if path is None:
@@ -5390,13 +4724,8 @@ class VRHEED_App(QMainWindow):
                 'ml_A': self.ml_spin.value(),
                 'fmin': self.fmin_spin.value(), 'fmax': self.fmax_spin.value(),
                 'history_min': self.hist_spin.value(),
+                'mme_open_s': self.mme_open_spin.value(),
             },
-            # v3: the simulated-pattern setup belongs with the ROIs because
-            # both describe the same geometry of the same sample.
-            'sim': dict({key: spin.value() for key, spin in self._sim_spins()},
-                        on=self.sim_on_cb.isChecked(),
-                        order=self.sim_order.value(),
-                        origin=list(self._sim_origin)),
             'desorb': {
                 'mode': self.desorb_mode_combo.currentData(),
                 'flux': self.desorb_flux_spin.value(),
@@ -5411,7 +4740,6 @@ class VRHEED_App(QMainWindow):
                 'tref_C': self.desorb_tref_spin.value(),
                 'rref_mls': self.desorb_rref_spin.value(),
                 'theta_ml': self.desorb_theta_spin.value(),
-                'mme_tsub_C': self.mme_tsub_spin.value(),
             },
         }
         with open(path, 'w') as f:
@@ -5462,23 +4790,10 @@ class VRHEED_App(QMainWindow):
                 spin.setValue(float(lat[key]))
         ana = data.get('analysis') or {}
         for key, spin in (('ml_A', self.ml_spin), ('fmin', self.fmin_spin),
-                          ('fmax', self.fmax_spin), ('history_min', self.hist_spin)):
+                          ('fmax', self.fmax_spin), ('history_min', self.hist_spin),
+                          ('mme_open_s', self.mme_open_spin)):
             if ana.get(key) is not None:
                 spin.setValue(float(ana[key]))
-
-        # v3 only; v1/v2 files simply leave the Simulate tab as it is.
-        sim = data.get('sim') or {}
-        for key, spin in self._sim_spins():
-            if sim.get(key) is not None:
-                spin.setValue(float(sim[key]))
-        if sim.get('order') is not None:
-            self.sim_order.setValue(int(sim['order']))
-        if sim.get('on') is not None:
-            self.sim_on_cb.setChecked(bool(sim['on']))
-        origin = sim.get('origin')
-        if isinstance(origin, (list, tuple)) and len(origin) == 2:
-            self._set_sim_origin(*origin)
-        self._mark_sim_dirty()
 
         des = data.get('desorb') or {}
         if des:
@@ -5499,8 +4814,7 @@ class VRHEED_App(QMainWindow):
                                   ('ea_eV', self.desorb_ea_spin),
                                   ('tref_C', self.desorb_tref_spin),
                                   ('rref_mls', self.desorb_rref_spin),
-                                  ('theta_ml', self.desorb_theta_spin),
-                                  ('mme_tsub_C', self.mme_tsub_spin)):
+                                  ('theta_ml', self.desorb_theta_spin)):
                     if des.get(key) is not None:
                         spin.setValue(float(des[key]))
                 if des.get('open') is not None:
@@ -5674,7 +4988,7 @@ class VRHEED_App(QMainWindow):
             "Per-ROI tracking of intensity, spot centroid, profile FWHM and "
             "streak spacing.<br>"
             "In-plane lattice constant and strain from streak separation.<br>"
-            "Kinematic Ewald-sphere pattern overlay.<br>"
+            "Simple MME III/V calculator from shutter open time and window span.<br>"
             "Recorded video and still images can be re-analysed offline.<br><br>"
             "Camera support: FLIR/Spinnaker (verified on hardware), USB "
             "cameras, network streams, screen capture and a simulated source, "
@@ -5717,7 +5031,6 @@ class VRHEED_App(QMainWindow):
             'analysis/fmin':         self.fmin_spin,
             'analysis/fmax':         self.fmax_spin,
             'analysis/history_min':  self.hist_spin,
-            'analysis/mme_smooth_s': self.mme_smooth_spin,
             'analysis/mme_open_s':   self.mme_open_spin,
             'desorb/preset':         self.desorb_preset_combo,
             'desorb/mode':           self.desorb_mode_combo,
@@ -5732,7 +5045,6 @@ class VRHEED_App(QMainWindow):
             'desorb/tref_C':         self.desorb_tref_spin,
             'desorb/rref_mls':       self.desorb_rref_spin,
             'desorb/theta_ml':       self.desorb_theta_spin,
-            'desorb/mme_tsub_C':     self.mme_tsub_spin,
             'display/colormap':      self.cmap_combo,
             'display/contrast_auto': self.contrast_auto_cb,
             'display/level_lo':      self.level_lo,
@@ -5740,14 +5052,7 @@ class VRHEED_App(QMainWindow):
             'display/gamma':         self.gamma_spin,
             'display/avg_n':         self.avg_spin,
             'display/show_fft':      self.show_fft_cb,
-            'sim/on':                self.sim_on_cb,
-            'sim/a':                 self.sim_a,
-            'sim/b':                 self.sim_b,
-            'sim/gamma':             self.sim_gamma,
-            'sim/azimuth':           self.sim_azim,
-            'sim/theta':             self.sim_theta,
-            'sim/order':             self.sim_order,
-            'sim/ppm':               self.sim_ppm,
+            'display/show_slice':    self.show_slice_cb,
         }
 
     @staticmethod
@@ -5789,9 +5094,7 @@ class VRHEED_App(QMainWindow):
 
     def _settings_snapshot(self):
         """Current values of everything _restore_settings can set."""
-        snap = {k: self._widget_get(w) for k, w in self._setting_widgets().items()}
-        snap['sim/origin'] = list(self._sim_origin)
-        return snap
+        return {k: self._widget_get(w) for k, w in self._setting_widgets().items()}
 
     def _apply_setting_values(self, values):
         widgets = self._setting_widgets()
@@ -5799,30 +5102,20 @@ class VRHEED_App(QMainWindow):
         try:
             for key, val in values.items():
                 try:
-                    if key == 'sim/origin':
-                        if isinstance(val, str):
-                            val = [float(p) for p in val.split(',')]
-                        if len(val) != 2:
-                            raise ValueError("origin needs two numbers")
-                        self._set_sim_origin(*val)
-                    elif key in widgets:
+                    if key in widgets:
                         self._widget_set(widgets[key], val)
                 except Exception as e:
                     logger.warning("Ignoring stored setting %s=%r: %s", key, val, e)
         finally:
             self._updating_preset = False
         self._on_desorb_mode_changed()
-        self._mark_sim_dirty()
 
     def _restore_settings(self):
         s = self._settings()
         values = {}
-        for key in list(self._setting_widgets()) + ['sim/origin']:
+        for key in self._setting_widgets():
             if s.contains(key):
-                val = s.value(key)
-                if key == 'sim/origin' and isinstance(val, (list, tuple)):
-                    val = [float(p) for p in val]
-                values[key] = val
+                values[key] = s.value(key)
         self._apply_setting_values(values)
 
         for key, restore in (('window/geometry', self.restoreGeometry),
@@ -5865,8 +5158,6 @@ class VRHEED_App(QMainWindow):
     def _save_settings(self):
         s = self._settings()
         for key, val in self._settings_snapshot().items():
-            if key == 'sim/origin':
-                val = f"{val[0]:.6f},{val[1]:.6f}"   # portable across backends
             s.setValue(key, val)
         s.setValue('window/geometry', self.saveGeometry())
         s.setValue('window/main_splitter', self.main_splitter.saveState())
@@ -5888,8 +5179,8 @@ class VRHEED_App(QMainWindow):
         self._apply_setting_values(self._defaults)
         self._last_dir = ""
         self.main_splitter.setSizes([1140, 460])
-        self.left_splitter.setSizes([750, 200])
-        self.plot_splitter.setSizes([400, 0, 300])
+        self.left_splitter.setSizes([950, 0])
+        self.plot_splitter.setSizes([400, 300])
         self.dash_splitter.setSizes(
             [self.dash_scroll.widget().sizeHint().height(), 400])
         logger.info("Settings reset to defaults")

@@ -208,28 +208,24 @@ check("position readout follows the seek",
 # --- session JSON round trip -------------------------------------------------
 
 win.roi_boxes[roi_idx]['metric'] = 'max'
-win.sim_a.setValue(4.123)
-win._set_sim_origin(0.42, 0.81)
+win.mme_open_spin.setValue(12.5)
 box_before = list(win.roi_boxes[roi_idx]['box'])
 sess = os.path.join(_TMP, "rois.json")
 win._save_session(sess)
 with open(sess) as f:
     payload = json.load(f)
 check("session file is version 3", payload.get('version') == 3)
-check("session stores the Simulate tab",
-      abs(payload['sim']['a'] - 4.123) < 1e-9 and
-      payload['sim']['origin'] == [0.42, 0.81])
+check("session stores analysis mme_open_s",
+      abs(payload['analysis']['mme_open_s'] - 12.5) < 1e-9)
 
-win.sim_a.setValue(3.0)
-win._set_sim_origin(0.5, 0.5)
+win.mme_open_spin.setValue(5.0)
 win._load_session(sess)
 check("session round-trips the ROI box and metric",
       len(win.roi_boxes) == 1 and
       np.allclose(win.roi_boxes[0]['box'], box_before) and
       win.roi_boxes[0]['metric'] == 'max')
-check("session round-trips the Simulate tab",
-      abs(win.sim_a.value() - 4.123) < 1e-9 and
-      np.allclose(win._sim_origin, (0.42, 0.81)))
+check("session round-trips mme_open_s",
+      abs(win.mme_open_spin.value() - 12.5) < 1e-9)
 
 # v1 (bare lists) and v2 (no sim block) files must still load.
 for ver, rois in ((1, [[0.1, 0.1, 0.3, 0.3]]),
@@ -240,7 +236,20 @@ for ver, rois in ((1, [[0.1, 0.1, 0.3, 0.3]]),
     win._load_session(p)
     check(f"loads a v{ver} session", len(win.roi_boxes) == 1)
 
-# --- MME shutter-cycle analysis ---------------------------------------------
+# --- optional horizontal slice -----------------------------------------------
+
+check("horizontal slice hidden by default",
+      not win.show_slice_cb.isChecked()
+      and not win.act_show_slice.isChecked()
+      and win.slice_container.isHidden())
+win.act_show_slice.setChecked(True)
+check("View menu toggles horizontal slice on and syncs checkbox",
+      win.show_slice_cb.isChecked() and not win.slice_container.isHidden())
+win.show_slice_cb.setChecked(False)
+check("unchecking horizontal slice hides it and syncs View menu",
+      not win.act_show_slice.isChecked() and win.slice_container.isHidden())
+
+# --- simple MME III/V calculator ---------------------------------------------
 
 def mme_history(fs=30.0, t_open=10.0, ratio=1.8, t_closed=10.0, n=5):
     """Square-ish MME transient: plateau, open (decay), recovery, plateau."""
@@ -263,109 +272,37 @@ mi = win._add_roi([0.40, 0.35, 0.60, 0.65], metric='mean')
 mt, my = mme_history()
 win.histories[mi].extend(my.tolist())
 win.times[mi].extend(mt.tolist())
-win.region.setRegion([0.0, float(mt[-1])])
-win.time_mme_cb.setChecked(True)
-pump_until(app, lambda: "III/V =" in win.mme_label.text(), timeout=5)
-res = win._mme_result
-check("MME label reports III/V", "III/V =" in win.mme_label.text(),
-      win.mme_label.text())
-check("MME ratio from the GUI is 1.8 within 2%",
-      res and abs(res['ratio_mean'] - 1.8) < 0.036 and res['n'] >= 4,
-      f"n={res.get('n')} ratio={res.get('ratio_mean')}")
-win._update_plots(force=True)
-check("MME markers drawn on the time plot", len(win._mme_items) > 0,
-      f"{len(win._mme_items)} items")
-
-check("III/V headline sits with the growth rates",
-      win.mme_ratio_value.isVisible()
-      and win.mme_ratio_value.text().startswith(f"{res['ratio_mean']:.3f}")
-      and win.mme_cycles_value.text().startswith(str(res['n'])),
-      f"{win.mme_ratio_value.text()} / {win.mme_cycles_value.text()}")
-ratio_txt = [it.toPlainText() for p, it in win._mme_items
-             if p is win.plot_time and isinstance(it, main.pg.TextItem)
-             and it.toPlainText().startswith("III/V")]
-want = [f"III/V\n{c['ratio']:.2f}" for c in res['cycles']
-        if main.np.isfinite(c['ratio'])]
-check("each cycle's III/V is written on the time plot",
-      len(ratio_txt) == len(res['cycles'])
-      and all(any(t.startswith(w) for t in ratio_txt) for w in want),
-      f"{ratio_txt[:3]}")
-
-mme_csv = os.path.join(_TMP, "mme.csv")
-win._export_mme(mme_csv)
-with open(mme_csv) as f:
-    lines = f.read().splitlines()
-mrows = list(csv.reader(l for l in lines if not l.startswith('#')))
-check("MME export has a header and one row per cycle",
-      mrows and mrows[0][:2] == ['cycle', 'A'] and len(mrows) - 1 == len(res['cycles']),
-      f"{len(mrows) - 1} rows")
-check("MME export records how A was found",
-      any(l.startswith("# A: detected") for l in lines))
-
 win.mme_open_spin.setValue(10.0)
-pump_until(app, lambda: win._mme_result.get('method') == 'recipe', timeout=3)
-check("changing the recipe open time recomputes while paused",
-      win._mme_result.get('method') == 'recipe'
-      and abs(win._mme_result['ratio_mean'] - 1.8) < 0.036,
-      str(win._mme_result.get('ratio_mean')))
-win.mme_open_spin.setValue(0.0)
+win.region.setRegion([3.0, 21.0])     # total = 18.0 s -> III/V = 1.800
+win.time_mme_cb.setChecked(True)
+check("simple MME computes III/V = total / shutter_open immediately",
+      win.mme_ratio_value.isVisible()
+      and win.mme_ratio_value.text() == "1.800"
+      and win.mme_total_value.text() == "18.00 s"
+      and "III/V = 1.800" in win.mme_label.text(),
+      f"{win.mme_ratio_value.text()} / {win.mme_total_value.text()} / {win.mme_label.text()}")
 
-win.time_deriv_cb.setChecked(True)
-xd, yd = win.deriv_curves[mi].getData()
-check("dI/dt panel shown with a signed derivative",
-      win.plot_deriv.isVisible() and yd is not None
-      and yd.min() < -10 and yd.max() > 1, f"{yd.min():.1f}..{yd.max():.1f}")
-xv, yv = win.time_curves[mi].getData()
-check("time plot still shows the values, not the derivative",
-      yv is not None and yv.min() > 30, f"min {yv.min():.1f}")
-check("dI/dt panel shares the time axis",
-      win.plot_deriv.getViewBox().linkedView(0) is win.plot_time.getViewBox())
-check("MME markers on the dI/dt panel too",
-      any(p is win.plot_deriv for p, _ in win._mme_items))
-check("dI/dt panel label says derivative",
-      "d/dt" in win.plot_deriv.getAxis('left').labelText)
-win.time_deriv_cb.setChecked(False)
-check("hiding dI/dt removes its curves and markers",
-      not win.plot_deriv.isVisible() and not win.deriv_curves
-      and not any(p is win.plot_deriv for p, _ in win._mme_items))
+win.region.setRegion([3.0, 15.0])     # total = 12.0 s -> III/V = 1.200
+check("dragging FFT window updates simple MME immediately",
+      win.mme_ratio_value.text() == "1.200"
+      and win.mme_total_value.text() == "12.00 s",
+      f"{win.mme_ratio_value.text()} / {win.mme_total_value.text()}")
+
+win.mme_open_spin.setValue(6.0)       # 12.0 / 6.0 = 2.000
+check("changing shutter open time updates simple MME immediately",
+      win.mme_ratio_value.text() == "2.000",
+      win.mme_ratio_value.text())
 
 # The FFT pane can be hidden; the rest of the dashboard keeps working.
 win.show_fft_cb.setChecked(False)
 win._update_plots(force=True)
 check("unticking FFT hides the FFT pane, time plot stays",
       win.fft_pane.isHidden() and not win.plot_time.isHidden()
-      and win.time_curves and win._mme_result)
+      and win.time_curves)
 win.show_fft_cb.setChecked(True)
 check("ticking FFT shows it again", not win.fft_pane.isHidden())
 
-# Once the history deque is full its length stops changing; new samples
-# must still trigger a recompute.
-key_before = win._mme_key
-win.times[mi] = deque(list(win.times[mi])[1:] + [float(mt[-1]) + 1 / 30.0],
-                      maxlen=len(win.times[mi]))
-win.histories[mi] = deque(list(win.histories[mi])[1:] + [100.0],
-                          maxlen=len(win.histories[mi]))
-win._mme_last_time = 0.0
-win._update_plots(force=True)
-check("MME recomputes on new samples even when the count is unchanged",
-      win._mme_key != key_before)
-win.time_logy_cb.setChecked(True)
-check("Log Y re-places the MME labels at once",
-      all(not isinstance(it, main.pg.TextItem) or it.pos().y() < 3
-          for _p, it in win._mme_items))
-win.time_logy_cb.setChecked(False)
-
-win.region.setRegion([5.0, 9.0])                 # inside one open phase
-pump(app, 0.6)
-check("a selection with no whole cycle says so",
-      "no complete cycle" in win.mme_label.text()
-      or "select at least" in win.mme_label.text(), win.mme_label.text())
-check("and draws no markers", len(win._mme_items) == 0)
-
-win.region.setRegion([0.0, float(mt[-1])])
-pump(app, 0.6)
 win._delete_roi(mi)
-check("deleting the ROI removes the MME markers", len(win._mme_items) == 0)
 win.time_mme_cb.setChecked(False)
 check("MME label hidden when off", not win.mme_label.isVisible())
 check("III/V headline hidden when off", not win.mme_ratio_value.isVisible())
@@ -454,16 +391,12 @@ check("nm/min Ga flux unit gives identical T_sub",
 win.desorb_unit_combo.setCurrentIndex(0)
 win.desorb_flux_spin.setValue(1.05)
 
-# dI/dt and Log Y compatibility.
-win.time_deriv_cb.setChecked(True)
-check("Ga desorb markers drawn on dI/dt panel too",
-      any(p is win.plot_deriv for p, _ in win._desorb_items))
+# Log Y compatibility.
 win.time_logy_cb.setChecked(True)
 check("Log Y re-places Ga desorb labels at once",
       all(not isinstance(it, main.pg.TextItem) or it.pos().y() < 3
           for p, it in win._desorb_items if p is win.plot_time))
 win.time_logy_cb.setChecked(False)
-win.time_deriv_cb.setChecked(False)
 
 # CSV export for Ga desorption.
 des_csv = os.path.join(_TMP, "ga_desorb.csv")
@@ -557,38 +490,10 @@ check("GUI AlGaN MME desorb mode recovers 725.0 C, III/N = 3.40, and x_Al",
       and "x_Al =" in win.desorb_label.text(),
       win.desorb_label.text())
 
-win._copy_desorb_temp_to_mme()
-check("→MME button copies measured T_sub into MME T spinbox",
-      abs(win.mme_tsub_spin.value()
-          - round(win._desorb_result['headline_temp_C'], 1)) < 1e-6,
-      f"got {win.mme_tsub_spin.value()}")
-
-win.time_mme_cb.setChecked(True)
-win._refresh_mme(force=True)
-check("MME points displays desorption-corrected supplied III/V and x_Al",
-      not win.time_desorb_cb.isChecked()
-      and "III/V (supplied) =" in win.mme_label.text()
-      and "Ga desorbed @" in win.mme_label.text()
-      and "x_Al =" in win.mme_label.text()
-      and abs(win._mme_result.get('ratio_true_mean', float('nan')) - 3.40) < 0.08,
-      win.mme_label.text())
-
-mme_corr_csv = os.path.join(_TMP, "mme_desorb_corr.csv")
-win._export_mme(mme_corr_csv)
-with open(mme_corr_csv) as f:
-    mc_lines = f.read().splitlines()
-mc_rows = list(csv.reader(l for l in mc_lines if not l.startswith('#')))
-check("MME export records Ga desorption correction header and ratio_true/x_al columns",
-      any(l.startswith("# mme_Phi_des_ML_per_s:") for l in mc_lines)
-      and 'ratio_true' in mc_rows[0] and 'x_al' in mc_rows[0]
-      and mc_rows[1][mc_rows[0].index('ratio_true')] != '')
-
-win.time_mme_cb.setChecked(False)
-win.time_desorb_cb.setChecked(True)
 check("desorb overlay checkbox is labelled III desorb",
       win.time_desorb_cb.text() == "III desorb", win.time_desorb_cb.text())
 
-# Binary Al desorption ("Al polishing", Phi_Ga=0, Phi_Al>0) & >1100 C handoff.
+# Binary Al desorption ("Al polishing", Phi_Ga=0, Phi_Al>0) & >1100 C.
 pal_ui = va.III_DESORB_PRESET_MAP['aln_droplet']
 win.desorb_preset_combo.setCurrentIndex(
     win.desorb_preset_combo.findData('aln_droplet'))
@@ -606,11 +511,9 @@ win.desorb_flux_n_spin.setValue(0.0)
 win.desorb_flux_al_spin.setValue(0.55)
 win.desorb_open_edit.setText("10")
 win._refresh_desorb(force=True)
-win._copy_desorb_temp_to_mme()
-check("GUI binary Al desorption (Phi_Ga=0, Phi_Al=0.55) recovers ~1105 C & copies to MME T",
+check("GUI binary Al desorption (Phi_Ga=0, Phi_Al=0.55) recovers ~1105 C",
       win.desorb_label.text().startswith("Al desorb:")
-      and abs(win._desorb_result.get('headline_temp_C', float('nan')) - 1105.0) < 1.2
-      and abs(win.mme_tsub_spin.value() - 1105.0) < 1.2,
+      and abs(win._desorb_result.get('headline_temp_C', float('nan')) - 1105.0) < 1.2,
       win.desorb_label.text())
 
 win.desorb_preset_combo.setCurrentIndex(
@@ -618,7 +521,6 @@ win.desorb_preset_combo.setCurrentIndex(
 win.desorb_flux_spin.setValue(0.80)
 win.desorb_flux_n_spin.setValue(0.0)
 win.desorb_flux_al_spin.setValue(0.0)
-win.mme_tsub_spin.setValue(0.0)
 
 win._delete_roi(di)
 check("deleting the ROI removes Ga desorb markers", len(win._desorb_items) == 0)
@@ -664,17 +566,17 @@ with open(os.environ['VRHEED_LOG_FILE']) as f:
 
 win.energy_spin.setValue(15.0)
 win.cmap_combo.setCurrentIndex(3)
+win.show_slice_cb.setChecked(True)
 win.close()
 pump(app, 0.1)
 win2 = main.VRHEED_App()
 check("QSettings round-trips a changed energy",
       abs(win2.energy_spin.value() - 15.0) < 1e-9, f"got {win2.energy_spin.value()}")
 check("QSettings round-trips the colormap", win2.cmap_combo.currentIndex() == 3)
-check("QSettings round-trips the shadow-edge origin",
-      np.allclose(win2._sim_origin, (0.42, 0.81)), str(win2._sim_origin))
+check("QSettings round-trips horizontal slice toggle", win2.show_slice_cb.isChecked())
 win2._reset_settings()
 check("reset restores the default energy", abs(win2.energy_spin.value() - 20.0) < 1e-9)
-check("reset restores the default origin", win2._sim_origin == (0.5, 0.75))
+check("reset hides horizontal slice by default", not win2.show_slice_cb.isChecked())
 win2.close()
 check("settings live in the sandbox, not the user's profile",
       os.path.exists(os.environ['VRHEED_SETTINGS_FILE']))

@@ -812,6 +812,10 @@ class SpinnakerBackend(CameraBackend):
         # 4. Raise GigE DeviceLinkThroughputLimit to 100 MB/s (safe on 1 Gbps)
         #    so a low power-on/saved limit does not cap the camera to ~3 fps.
         self._apply_fast_stream_defaults()
+        # Re-assert manual gain/exposure after pixel-format/ADC changes in case
+        # firmware resets auto-exposure or auto-gain on format switches.
+        for feat, val in (("GainAuto", "Off"), ("ExposureAuto", "Off")):
+            self._guard(feat, self._set_feature, feat, val)
 
         for label, feat in GENICAM_ID_FEATURES:
             try:
@@ -933,8 +937,21 @@ class SpinnakerBackend(CameraBackend):
                     pass
 
     @staticmethod
-    def _set_clamped(node, value):
+    def _set_clamped(node, value, bounds=None):
+        """Write ``value`` to ``node`` clamped to ``bounds`` without extra GenICam
+        round-trips in the common case.  Queries GetMin/GetMax only when no
+        cached bounds exist or if the camera rejects the value (e.g. a dynamic
+        ceiling that moved after an exposure change)."""
         v = float(value)
+        if bounds is not None:
+            lo, hi = bounds
+            if np.isfinite(lo) and np.isfinite(hi) and hi >= lo:
+                v = min(max(v, lo), hi)
+            try:
+                node.SetValue(v)
+                return
+            except Exception:
+                pass
         try:
             lo, hi = float(node.GetMin()), float(node.GetMax())
             if np.isfinite(lo) and np.isfinite(hi) and hi >= lo:
@@ -943,9 +960,18 @@ class SpinnakerBackend(CameraBackend):
             pass
         node.SetValue(v)
 
-    def _set_gain(self, v):          self._set_clamped(self._cam.Gain, v)
-    def _set_exposure_ms(self, v):   self._set_clamped(self._cam.ExposureTime, v * 1000.0)
-    def _set_frame_rate(self, v):    self._set_clamped(self._cam.AcquisitionFrameRate, v)
+    def _set_gain(self, v):
+        self._set_clamped(self._cam.Gain, v, self.gain_range)
+
+    def _set_exposure_ms(self, v):
+        bounds = (None if self.exposure_range_ms is None
+                  else (self.exposure_range_ms[0] * 1000.0,
+                        self.exposure_range_ms[1] * 1000.0))
+        self._set_clamped(self._cam.ExposureTime, v * 1000.0, bounds)
+
+    def _set_frame_rate(self, v):
+        self._set_clamped(self._cam.AcquisitionFrameRate, v,
+                          self.frame_rate_range)
 
     def _set_hw_binning(self, n):
         n = min(n, int(self._cam.BinningHorizontal.GetMax()))
