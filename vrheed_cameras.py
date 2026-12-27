@@ -840,10 +840,41 @@ class SpinnakerBackend(CameraBackend):
         except Exception:
             return False
 
+    def _enable_sum_binning(self):
+        """Select hardware Sum binning (4x/16x brighter for dim RHEED streaks).
+
+        Returns True if Sum mode was accepted (or if the camera doesn't expose
+        a binning-mode node at all, as on some older models).
+        """
+        if not self._set_enum_const(self._cam, "BinningSelector", "BinningSelector_All"):
+            self._set_enum_const(self._cam, "BinningSelector", "BinningSelector_Sensor")
+        h_ok = self._set_enum_const(
+            self._cam, "BinningHorizontalMode", "BinningHorizontalMode_Sum")
+        v_ok = self._set_enum_const(
+            self._cam, "BinningVerticalMode", "BinningVerticalMode_Sum")
+        return h_ok and v_ok
+
+    def _hw_bin_max(self):
+        try:
+            return int(self._cam.BinningHorizontal.GetMax())
+        except Exception:
+            return 1
+
     def _apply_fast_stream_defaults(self):
-        # Pixel format: Mono8 first (luminance, 1 B/px), else BayerRG8 (1 B/px).
-        if not self._set_enum_const(self._cam, "PixelFormat", "PixelFormat_Mono8"):
+        # Pixel format: prefer 1 B/px (Mono8 on mono sensors, or Mono8 on color
+        # sensors IF hardware Sum binning still works in Mono8).  On color
+        # Blackfly S models (e.g. BFS-PGE-31S4C), Mono8 engages the on-camera
+        # ISP which can force Average-only binning or lock BinningHorizontal to
+        # 1; in that case fall back to BayerRG8 (still 1 B/px, same GigE speed)
+        # so hardware Sum binning keeps working and boosts dim RHEED brightness.
+        mono_ok = self._set_enum_const(self._cam, "PixelFormat", "PixelFormat_Mono8")
+        sum_ok = self._enable_sum_binning()
+        if mono_ok and (not sum_ok or self._hw_bin_max() < 2):
+            if self._set_enum_const(self._cam, "PixelFormat", "PixelFormat_BayerRG8"):
+                self._enable_sum_binning()
+        elif not mono_ok:
             self._set_enum_const(self._cam, "PixelFormat", "PixelFormat_BayerRG8")
+            self._enable_sum_binning()
         # Faster sensor ADC readout when streaming 8-bit.
         if not self._set_enum_const(self._cam, "AdcBitDepth", "AdcBitDepth_Bit8"):
             self._set_enum_const(self._cam, "AdcBitDepth", "AdcBitDepth_Bit10")
@@ -974,6 +1005,7 @@ class SpinnakerBackend(CameraBackend):
                           self.frame_rate_range)
 
     def _set_hw_binning(self, n):
+        self._enable_sum_binning()
         n = min(n, int(self._cam.BinningHorizontal.GetMax()))
         self._cam.BinningHorizontal.SetValue(n)
         self._cam.BinningVertical.SetValue(n)
@@ -988,6 +1020,14 @@ class SpinnakerBackend(CameraBackend):
                 node.SetValue(node.GetMax())
             except Exception:
                 pass
+        try:
+            pf = str(self._cam.PixelFormat.GetValue())
+            w = int(self._cam.Width.GetValue())
+            h = int(self._cam.Height.GetValue())
+            logger.info("Spinnaker hw binning %dx%d (%dx%d, PixelFormat=%s)",
+                        n, n, w, h, pf)
+        except Exception:
+            pass
         return n
 
 
