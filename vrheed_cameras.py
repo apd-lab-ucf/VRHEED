@@ -801,6 +801,18 @@ class SpinnakerBackend(CameraBackend):
 
         for feat, val in GENICAM_MANUAL_SETUP:
             self._guard(feat, self._set_feature, feat, val)
+
+        # Fast-streaming defaults for Blackfly S (especially GigE color models
+        # like BFS-PGE-31S4C):
+        # 1. Mono8 (1 B/px vs 3 B/px RGB8 or 2 B/px Mono16) triples GigE frame
+        #    rate and avoids per-frame BGR->gray conversion.
+        # 2. 8- or 10-bit ADC readout roughly doubles Sony IMX sensor FPS.
+        # 3. NewestOnly stream buffer handling prevents multi-second latency
+        #    backlog if the UI or network pauses briefly.
+        # 4. Raise GigE DeviceLinkThroughputLimit to 100 MB/s (safe on 1 Gbps)
+        #    so a low power-on/saved limit does not cap the camera to ~3 fps.
+        self._apply_fast_stream_defaults()
+
         for label, feat in GENICAM_ID_FEATURES:
             try:
                 self._meta[label] = str(getattr(self._cam, feat).GetValue())
@@ -809,6 +821,45 @@ class SpinnakerBackend(CameraBackend):
         self._guard("frame rate enable", self._set_feature,
                     "AcquisitionFrameRateEnable", True)
         self.refresh_ranges()
+
+    def _set_enum_const(self, owner, attr, const_name):
+        """Set a PySpin enum node using its SDK constant if both exist."""
+        const = getattr(self._PySpin, const_name, None)
+        if const is None:
+            return False
+        node = getattr(owner, attr, None)
+        if node is None:
+            return False
+        try:
+            node.SetValue(const)
+            return True
+        except Exception:
+            return False
+
+    def _apply_fast_stream_defaults(self):
+        # Pixel format: Mono8 first (luminance, 1 B/px), else BayerRG8 (1 B/px).
+        if not self._set_enum_const(self._cam, "PixelFormat", "PixelFormat_Mono8"):
+            self._set_enum_const(self._cam, "PixelFormat", "PixelFormat_BayerRG8")
+        # Faster sensor ADC readout when streaming 8-bit.
+        if not self._set_enum_const(self._cam, "AdcBitDepth", "AdcBitDepth_Bit8"):
+            self._set_enum_const(self._cam, "AdcBitDepth", "AdcBitDepth_Bit10")
+        # Low-latency stream buffer mode: always deliver the newest frame.
+        tl_stream = getattr(self._cam, "TLStream", None)
+        if tl_stream is not None:
+            self._set_enum_const(
+                tl_stream, "StreamBufferHandlingMode",
+                "StreamBufferHandlingMode_NewestOnly")
+        # GigE/USB3 throughput limit: ensure a conservative limit isn't
+        # artificially throttling FPS (cap at 100 MB/s for 1 Gbps GigE safety).
+        try:
+            node = getattr(self._cam, "DeviceLinkThroughputLimit", None)
+            if node is not None:
+                lo, hi = int(node.GetMin()), int(node.GetMax())
+                target = min(hi, 100_000_000)
+                if target >= lo:
+                    node.SetValue(target)
+        except Exception:
+            pass
 
     def refresh_ranges(self):
         if self._cam is None:
@@ -881,9 +932,20 @@ class SpinnakerBackend(CameraBackend):
                 except Exception:
                     pass
 
-    def _set_gain(self, v):          self._cam.Gain.SetValue(v)
-    def _set_exposure_ms(self, v):   self._cam.ExposureTime.SetValue(v * 1000.0)
-    def _set_frame_rate(self, v):    self._cam.AcquisitionFrameRate.SetValue(v)
+    @staticmethod
+    def _set_clamped(node, value):
+        v = float(value)
+        try:
+            lo, hi = float(node.GetMin()), float(node.GetMax())
+            if np.isfinite(lo) and np.isfinite(hi) and hi >= lo:
+                v = min(max(v, lo), hi)
+        except Exception:
+            pass
+        node.SetValue(v)
+
+    def _set_gain(self, v):          self._set_clamped(self._cam.Gain, v)
+    def _set_exposure_ms(self, v):   self._set_clamped(self._cam.ExposureTime, v * 1000.0)
+    def _set_frame_rate(self, v):    self._set_clamped(self._cam.AcquisitionFrameRate, v)
 
     def _set_hw_binning(self, n):
         n = min(n, int(self._cam.BinningHorizontal.GetMax()))

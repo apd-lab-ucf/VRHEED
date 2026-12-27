@@ -2159,9 +2159,11 @@ class VRHEED_App(QMainWindow):
         if self.cam:
             self.cam.set_exposure_ms(v)
             # Lowering exposure raises the hardware's max frame rate; refresh
-            # the spinbox range so Target FPS is never stuck at an old ceiling.
+            # the spinbox range and re-apply Target FPS so the camera actually
+            # speeds up instead of staying at a previously clamped rate.
             self.cam.refresh_ranges()
             self._apply_control_ranges(self.cam)
+            self.cam.set_frame_rate(self.fps_spin.value())
 
     def _on_target_fps(self, v):
         if self.cam:
@@ -2262,6 +2264,7 @@ class VRHEED_App(QMainWindow):
             # Hardware binning changes sensor readout time and max frame rate.
             self.cam.refresh_ranges()
             self._apply_control_ranges(self.cam)
+            self.cam.set_frame_rate(self.fps_spin.value())
         except Exception as e:
             QMessageBox.warning(self, "Binning", f"Could not set binning: {e}")
         # Anything still queued is at the old resolution and would be drawn
