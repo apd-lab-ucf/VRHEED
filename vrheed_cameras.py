@@ -802,20 +802,16 @@ class SpinnakerBackend(CameraBackend):
         for feat, val in GENICAM_MANUAL_SETUP:
             self._guard(feat, self._set_feature, feat, val)
 
-        # Fast-streaming defaults for Blackfly S (especially GigE color models
-        # like BFS-PGE-31S4C):
-        # 1. Mono8 (1 B/px vs 3 B/px RGB8 or 2 B/px Mono16) triples GigE frame
-        #    rate and avoids per-frame BGR->gray conversion.
-        # 2. 8- or 10-bit ADC readout roughly doubles Sony IMX sensor FPS.
-        # 3. NewestOnly stream buffer handling prevents multi-second latency
+        # Safe transport-layer defaults for Blackfly S:
+        # 1. NewestOnly stream buffer handling prevents multi-second latency
         #    backlog if the UI or network pauses briefly.
-        # 4. Raise GigE DeviceLinkThroughputLimit to 100 MB/s (safe on 1 Gbps)
-        #    so a low power-on/saved limit does not cap the camera to ~3 fps.
+        # 2. Raise GigE DeviceLinkThroughputLimit to 100 MB/s (safe on 1 Gbps)
+        #    so a low limit does not throttle FPS.
+        # Do NOT override PixelFormat, AdcBitDepth, or BinningSelector/Mode
+        # here: on color Blackfly S models (e.g. BFS-PGE-31S4C), forcing Mono8
+        # engages the on-camera ISP and breaks the sensor's native Sum binning
+        # brightness boost that v2.2.0 relied on.
         self._apply_fast_stream_defaults()
-        # Re-assert manual gain/exposure after pixel-format/ADC changes in case
-        # firmware resets auto-exposure or auto-gain on format switches.
-        for feat, val in (("GainAuto", "Off"), ("ExposureAuto", "Off")):
-            self._guard(feat, self._set_feature, feat, val)
 
         for label, feat in GENICAM_ID_FEATURES:
             try:
@@ -840,44 +836,7 @@ class SpinnakerBackend(CameraBackend):
         except Exception:
             return False
 
-    def _enable_sum_binning(self):
-        """Select hardware Sum binning (4x/16x brighter for dim RHEED streaks).
-
-        Returns True if Sum mode was accepted (or if the camera doesn't expose
-        a binning-mode node at all, as on some older models).
-        """
-        if not self._set_enum_const(self._cam, "BinningSelector", "BinningSelector_All"):
-            self._set_enum_const(self._cam, "BinningSelector", "BinningSelector_Sensor")
-        h_ok = self._set_enum_const(
-            self._cam, "BinningHorizontalMode", "BinningHorizontalMode_Sum")
-        v_ok = self._set_enum_const(
-            self._cam, "BinningVerticalMode", "BinningVerticalMode_Sum")
-        return h_ok and v_ok
-
-    def _hw_bin_max(self):
-        try:
-            return int(self._cam.BinningHorizontal.GetMax())
-        except Exception:
-            return 1
-
     def _apply_fast_stream_defaults(self):
-        # Pixel format: prefer 1 B/px (Mono8 on mono sensors, or Mono8 on color
-        # sensors IF hardware Sum binning still works in Mono8).  On color
-        # Blackfly S models (e.g. BFS-PGE-31S4C), Mono8 engages the on-camera
-        # ISP which can force Average-only binning or lock BinningHorizontal to
-        # 1; in that case fall back to BayerRG8 (still 1 B/px, same GigE speed)
-        # so hardware Sum binning keeps working and boosts dim RHEED brightness.
-        mono_ok = self._set_enum_const(self._cam, "PixelFormat", "PixelFormat_Mono8")
-        sum_ok = self._enable_sum_binning()
-        if mono_ok and (not sum_ok or self._hw_bin_max() < 2):
-            if self._set_enum_const(self._cam, "PixelFormat", "PixelFormat_BayerRG8"):
-                self._enable_sum_binning()
-        elif not mono_ok:
-            self._set_enum_const(self._cam, "PixelFormat", "PixelFormat_BayerRG8")
-            self._enable_sum_binning()
-        # Faster sensor ADC readout when streaming 8-bit.
-        if not self._set_enum_const(self._cam, "AdcBitDepth", "AdcBitDepth_Bit8"):
-            self._set_enum_const(self._cam, "AdcBitDepth", "AdcBitDepth_Bit10")
         # Low-latency stream buffer mode: always deliver the newest frame.
         tl_stream = getattr(self._cam, "TLStream", None)
         if tl_stream is not None:
@@ -1005,7 +964,6 @@ class SpinnakerBackend(CameraBackend):
                           self.frame_rate_range)
 
     def _set_hw_binning(self, n):
-        self._enable_sum_binning()
         n = min(n, int(self._cam.BinningHorizontal.GetMax()))
         self._cam.BinningHorizontal.SetValue(n)
         self._cam.BinningVertical.SetValue(n)
