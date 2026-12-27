@@ -301,6 +301,158 @@ GROUP_QSS = ("QGroupBox{color:white;border:1px solid #7f8c8d;border-radius:4px;"
 
 
 # ---------------------------------------------------------------------------
+# Fast NumPy ring buffer (drop-in replacement for deque(maxlen=...))
+# ---------------------------------------------------------------------------
+
+class FloatRingBuffer:
+    """Fixed-capacity float64 ring buffer with zero-copy NumPy array access.
+
+    Replaces ``collections.deque(maxlen=...)`` for ROI histories and timestamps.
+    Converting a 54,000-element Python deque via ``np.array(deque)`` iterates
+    54k Python float objects on every plot redraw; this keeps samples in a
+    contiguous ``float64`` array so ``to_array()`` is O(1) zero-copy until the
+    buffer wraps, and a single C-level concatenate thereafter.
+    """
+
+    def __init__(self, iterable=(), maxlen=None):
+        self._maxlen = int(maxlen) if maxlen is not None else None
+        init_cap = min(self._maxlen, 1024) if self._maxlen else 1024
+        self._buf = np.empty(max(init_cap, 1), dtype=np.float64)
+        self._head = 0       # next write index
+        self._size = 0       # number of valid samples
+        self._wrapped = False
+        if iterable is not None:
+            self.extend(iterable)
+
+    @property
+    def maxlen(self):
+        return self._maxlen
+
+    def _grow(self, min_cap):
+        cap = self._buf.size
+        while cap < min_cap:
+            cap *= 2
+        if self._maxlen is not None:
+            cap = min(cap, self._maxlen)
+        new_buf = np.empty(cap, dtype=np.float64)
+        if self._size:
+            new_buf[:self._size] = self._buf[:self._size]
+        self._buf = new_buf
+
+    def append(self, value):
+        v = float(value)
+        if self._maxlen == 0:
+            return
+        if not self._wrapped:
+            if self._head >= self._buf.size:
+                if self._maxlen is None or self._buf.size < self._maxlen:
+                    self._grow(self._head + 1)
+                else:
+                    self._wrapped = True
+                    self._head = 0
+        self._buf[self._head] = v
+        if self._wrapped:
+            self._head = (self._head + 1) % self._buf.size
+        else:
+            self._head += 1
+            self._size = self._head
+
+    def extend(self, iterable):
+        arr = np.asarray(iterable, dtype=np.float64).ravel()
+        n = arr.size
+        if n == 0 or self._maxlen == 0:
+            return
+        if self._maxlen is not None and n >= self._maxlen:
+            arr = arr[-self._maxlen:]
+            if self._buf.size < self._maxlen:
+                self._buf = np.empty(self._maxlen, dtype=np.float64)
+            self._buf[:self._maxlen] = arr
+            self._size = self._maxlen
+            self._head = 0
+            self._wrapped = True
+            return
+        if not self._wrapped:
+            need = self._size + n
+            if self._maxlen is None or need <= self._maxlen:
+                if need > self._buf.size:
+                    self._grow(need)
+                self._buf[self._head:self._head + n] = arr
+                self._head += n
+                self._size = self._head
+                return
+            # Crosses maxlen for the first time: grow to maxlen and wrap.
+            if self._buf.size < self._maxlen:
+                self._grow(self._maxlen)
+            first = self._maxlen - self._head
+            self._buf[self._head:self._maxlen] = arr[:first]
+            rem = n - first
+            self._buf[:rem] = arr[first:]
+            self._head = rem % self._maxlen
+            self._size = self._maxlen
+            self._wrapped = True
+            return
+        cap = self._buf.size
+        first = min(n, cap - self._head)
+        self._buf[self._head:self._head + first] = arr[:first]
+        rem = n - first
+        if rem:
+            self._buf[:rem] = arr[first:]
+        self._head = (self._head + n) % cap
+
+    def pop(self):
+        if self._size == 0:
+            raise IndexError("pop from an empty FloatRingBuffer")
+        if self._wrapped:
+            # Linearize once on pop (only used during video seek-back).
+            cur = self.to_array()
+            self._buf[:cur.size] = cur
+            self._head = cur.size
+            self._wrapped = False
+        self._head -= 1
+        self._size -= 1
+        return float(self._buf[self._head])
+
+    def clear(self):
+        self._head = 0
+        self._size = 0
+        self._wrapped = False
+
+    def to_array(self):
+        """Return samples in chronological order as a 1-D float64 ndarray."""
+        if self._size == 0:
+            return self._buf[:0]
+        if not self._wrapped:
+            return self._buf[:self._size]
+        if self._head == 0:
+            return self._buf
+        return np.concatenate((self._buf[self._head:], self._buf[:self._head]))
+
+    def __array__(self, dtype=None):
+        arr = self.to_array()
+        return arr if (dtype is None or arr.dtype == dtype) else arr.astype(dtype)
+
+    def __len__(self):
+        return self._size
+
+    def __bool__(self):
+        return self._size > 0
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return self.to_array()[idx]
+        if idx < 0:
+            idx += self._size
+        if idx < 0 or idx >= self._size:
+            raise IndexError("FloatRingBuffer index out of range")
+        if not self._wrapped:
+            return float(self._buf[idx])
+        return float(self._buf[(self._head + idx) % self._buf.size])
+
+    def __iter__(self):
+        return iter(self.to_array().tolist())
+
+
+# ---------------------------------------------------------------------------
 # Camera display widget
 # ---------------------------------------------------------------------------
 
@@ -515,7 +667,7 @@ class VRHEED_App(QMainWindow):
         self.video_writer        = None
         self.is_recording        = False
         self._rec_size           = None   # (w, h) the writer was opened with
-        self._last_display_frame = None   # camera-res BGR frame for snap/record
+        self._last_f8            = None   # camera-res 8-bit gray for snap/record
         self.video_cap           = None
         self.video_fps           = 30.0
         self.video_nframes       = 0
@@ -2006,6 +2158,10 @@ class VRHEED_App(QMainWindow):
     def _on_exp(self, v):
         if self.cam:
             self.cam.set_exposure_ms(v)
+            # Lowering exposure raises the hardware's max frame rate; refresh
+            # the spinbox range so Target FPS is never stuck at an old ceiling.
+            self.cam.refresh_ranges()
+            self._apply_control_ranges(self.cam)
 
     def _on_target_fps(self, v):
         if self.cam:
@@ -2103,6 +2259,9 @@ class VRHEED_App(QMainWindow):
             # reduction and the higher frame rate.
             if self.cam.binning_is_software:
                 how = " (software)"
+            # Hardware binning changes sensor readout time and max frame rate.
+            self.cam.refresh_ranges()
+            self._apply_control_ranges(self.cam)
         except Exception as e:
             QMessageBox.warning(self, "Binning", f"Could not set binning: {e}")
         # Anything still queued is at the old resolution and would be drawn
@@ -2245,16 +2404,27 @@ class VRHEED_App(QMainWindow):
             self.cam_combo.blockSignals(False)
         self._reset_averaging()
         self._clear_reference()
-        self._apply_control_ranges(cam)
         self._set_camera_controls_enabled(True)
         self._populate_resolutions()
 
-        # Push the panel's current values down to the new camera, so what the
-        # controls say is what the camera is doing.
+        # Apply binning and exposure BEFORE clamping control ranges and setting
+        # Target FPS: on FLIR/GenICam cameras AcquisitionFrameRate.GetMax() is
+        # computed dynamically from the active binning and exposure, so reading
+        # it at 1x binning or long exposure would clamp Target FPS to ~3 fps
+        # for the rest of the session.
+        want_fps = self.fps_spin.value()
+        cam.set_binning(self._bin_group.checkedId() or 1)
+        cam.refresh_ranges()
+        self._apply_control_ranges(cam)
         cam.set_gain(self.gain_spin.value())
         cam.set_exposure_ms(self.exp_spin.value())
+        cam.refresh_ranges()
+        self._apply_control_ranges(cam)
+        self.fps_spin.blockSignals(True)
+        self.fps_spin.setValue(
+            min(max(want_fps, self.fps_spin.minimum()), self.fps_spin.maximum()))
+        self.fps_spin.blockSignals(False)
         cam.set_frame_rate(self.fps_spin.value())
-        cam.set_binning(self._bin_group.checkedId() or 1)
 
         self.btn_cam_connect.setText("Disconnect")
         self._update_binning_note()
@@ -3015,24 +3185,15 @@ class VRHEED_App(QMainWindow):
                 self._gamma_cached = gamma
             f8 = self._gamma_lut[f8]
 
+        self._last_f8 = f8
         cmap = COLORMAPS[self.cmap_combo.currentIndex()][1]
-        display = (cv2.cvtColor(f8, cv2.COLOR_GRAY2BGR) if cmap is None
-                   else cv2.applyColorMap(f8, cmap))
+        fh_full, fw_full = f8.shape[:2]   # full camera-resolution dims
 
-        # Build camera-resolution frame with ROI overlays for snap / recording
-        rec_frame = display.copy()
-        fh_rec, fw_rec = rec_frame.shape[:2]
-        for i, roi in enumerate(self.roi_boxes):
-            bx = roi['box']
-            rx1, ry1 = int(bx[0] * fw_rec), int(bx[1] * fh_rec)
-            rx2, ry2 = int(bx[2] * fw_rec), int(bx[3] * fh_rec)
-            rc = (255, 255, 255) if i == self.active_roi else self.ROI_COLORS[i % 4]
-            cv2.rectangle(rec_frame, (rx1, ry1), (rx2, ry2), rc, 2)
-        self._last_display_frame = rec_frame
-
+        # Only build a full-resolution colorized frame with ROIs while recording
+        # (SNAP IMAGE builds it lazily from self._last_f8 on demand).
         if self.is_recording and self.video_writer is not None:
-            if self._rec_size == (fw_rec, fh_rec):
-                self.video_writer.write(rec_frame)
+            if self._rec_size == (fw_full, fh_full):
+                self.video_writer.write(self._build_rec_frame(f8, cmap))
             else:
                 self._toggle_recording()
                 QMessageBox.warning(
@@ -3040,9 +3201,8 @@ class VRHEED_App(QMainWindow):
                     "The frame size changed while recording, so the file was "
                     "closed rather than silently dropping frames.")
 
-        fh_full, fw_full = display.shape[:2]   # full camera-resolution dims
-
-        # Apply zoom: crop display to the visible viewport
+        # Apply zoom on the 1-channel grayscale image FIRST, then resize 1-channel
+        # to the display viewport before colormapping — 3-10x less pixel work.
         if self._zoom_level > 1.0:
             vw = fw_full / self._zoom_level
             vh = fh_full / self._zoom_level
@@ -3056,18 +3216,21 @@ class VRHEED_App(QMainWindow):
             self._zoom_cy = (vy1 + vh / 2) / fh_full
             self._vp_x1 = vx1 / fw_full;  self._vp_y1 = vy1 / fh_full
             self._vp_w  = vw  / fw_full;  self._vp_h  = vh  / fh_full
-            display = display[int(vy1):int(vy2), int(vx1):int(vx2)]
+            crop_gray = f8[int(vy1):int(vy2), int(vx1):int(vx2)]
         else:
             self._vp_x1 = 0.0;  self._vp_y1 = 0.0
             self._vp_w  = 1.0;  self._vp_h  = 1.0
+            crop_gray = f8
 
         win_w = max(self.cam_label.width(), 100)
         win_h = max(self.cam_label.height(), 100)
-        h, w  = display.shape[:2]
+        h, w  = crop_gray.shape[:2]
         scale = min(win_w / w, win_h / h)
         new_w, new_h = max(int(w * scale), 1), max(int(h * scale), 1)
         off_x, off_y = (win_w - new_w) // 2, (win_h - new_h) // 2
-        disp_sm    = cv2.resize(display, (new_w, new_h))
+        gray_sm = cv2.resize(crop_gray, (new_w, new_h))
+        disp_sm = (cv2.cvtColor(gray_sm, cv2.COLOR_GRAY2BGR) if cmap is None
+                   else cv2.applyColorMap(gray_sm, cmap))
         final_view = cv2.copyMakeBorder(
             disp_sm, off_y, win_h - new_h - off_y, off_x, win_w - new_w - off_x,
             cv2.BORDER_CONSTANT, value=(0, 0, 0))
@@ -3106,16 +3269,37 @@ class VRHEED_App(QMainWindow):
         qimg = QImage(rgb.data, win_w, win_h, win_w * 3, QImage.Format_RGB888)
         self.cam_label.setPixmap(QPixmap.fromImage(qimg))
 
+    def _build_rec_frame(self, f8, cmap=None):
+        """Colorize a camera-resolution 8-bit frame with ROI boxes for snap/rec."""
+        if cmap is None:
+            cmap = COLORMAPS[self.cmap_combo.currentIndex()][1]
+        rec_frame = (cv2.cvtColor(f8, cv2.COLOR_GRAY2BGR) if cmap is None
+                     else cv2.applyColorMap(f8, cmap))
+        fh_rec, fw_rec = rec_frame.shape[:2]
+        for i, roi in enumerate(self.roi_boxes):
+            bx = roi['box']
+            rx1, ry1 = int(bx[0] * fw_rec), int(bx[1] * fh_rec)
+            rx2, ry2 = int(bx[2] * fw_rec), int(bx[3] * fh_rec)
+            rc = (255, 255, 255) if i == self.active_roi else self.ROI_COLORS[i % 4]
+            cv2.rectangle(rec_frame, (rx1, ry1), (rx2, ry2), rc, 2)
+        return rec_frame
+
     def _to_8bit(self, src):
         """Map raw counts to 0-255 for display, honouring the contrast mode."""
-        a = np.asarray(src, dtype=np.float32)
-        if self.contrast_auto_cb.isChecked():
-            lo, hi = float(a.min()), float(a.max())
-        else:
+        auto = self.contrast_auto_cb.isChecked()
+        if not auto:
             lo, hi = float(self.level_lo.value()), float(self.level_hi.value())
+            if src.dtype == np.uint8 and lo <= 0.0 and hi >= 255.0:
+                return src
+        else:
+            lo, hi = float(src.min()), float(src.max())
         if hi <= lo:
             hi = lo + 1.0
-        return np.clip((a - lo) * (255.0 / (hi - lo)), 0, 255).astype(np.uint8)
+        scale = 255.0 / (hi - lo)
+        if src.dtype == np.uint8:
+            return cv2.convertScaleAbs(src, alpha=scale, beta=-lo * scale)
+        a = np.asarray(src, dtype=np.float32)
+        return np.clip((a - lo) * scale, 0, 255).astype(np.uint8)
 
     def _norm_to_disp(self, nx, ny):
         """Normalized full-frame coord → display-label pixel."""
@@ -3250,12 +3434,15 @@ class VRHEED_App(QMainWindow):
 
         metrics_shown = False
         for i, history in self.histories.items():
-            data = np.array(history, dtype=np.float64)
+            data = (history.to_array() if isinstance(history, FloatRingBuffer)
+                    else np.asarray(history, dtype=np.float64))
             # Real timestamps, one per sample.  An ROI drawn ten minutes into
             # a growth therefore starts ten minutes along the axis instead of
             # being redrawn from zero, and a saturated (wrapped) history keeps
             # its true times instead of sliding back toward the origin.
-            t_sec = np.array(self.times[i], dtype=np.float64)
+            t_buf = self.times[i]
+            t_sec = (t_buf.to_array() if isinstance(t_buf, FloatRingBuffer)
+                     else np.asarray(t_buf, dtype=np.float64))
             if data.size != t_sec.size:          # defensive: never plot ragged
                 n = min(data.size, t_sec.size)
                 data, t_sec = data[-n:], t_sec[-n:]
@@ -3612,8 +3799,11 @@ class VRHEED_App(QMainWindow):
         """
         if i is None or i not in self.histories:
             return None
-        t = np.array(self.times[i], dtype=np.float64)
-        v = np.array(self.histories[i], dtype=np.float64)
+        t_buf, v_buf = self.times[i], self.histories[i]
+        t = (t_buf.to_array() if isinstance(t_buf, FloatRingBuffer)
+             else np.asarray(t_buf, dtype=np.float64))
+        v = (v_buf.to_array() if isinstance(v_buf, FloatRingBuffer)
+             else np.asarray(v_buf, dtype=np.float64))
         n = min(t.size, v.size)
         t, v = t[-n:], v[-n:]
         lo, hi = self.selected_range
@@ -4593,8 +4783,8 @@ class VRHEED_App(QMainWindow):
             track = self.track_combo.currentData() or 'off'
         self.roi_boxes.append({'box': box, 'slice_y': slice_y,
                                'metric': metric, 'track': track})
-        self.histories[idx] = deque(maxlen=self._history_maxlen())
-        self.times[idx]     = deque(maxlen=self._history_maxlen())
+        self.histories[idx] = FloatRingBuffer(maxlen=self._history_maxlen())
+        self.times[idx]     = FloatRingBuffer(maxlen=self._history_maxlen())
         self.active_roi = idx
         self._slice_dirty = True
         self._sync_metric_combo()
@@ -5081,11 +5271,11 @@ class VRHEED_App(QMainWindow):
         return max(256, int(self.hist_spin.value() * 60 * rate))
 
     def _on_history_changed(self):
-        """Resize every existing deque to the new maxlen, preserving data."""
+        """Resize every existing history buffer to the new maxlen, preserving data."""
         new_len = self._history_maxlen()
         for store in (self.histories, self.times):
             for idx, old in store.items():
-                store[idx] = deque(old, maxlen=new_len)
+                store[idx] = FloatRingBuffer(old, maxlen=new_len)
         if not self.roi_boxes:
             self._reset_time_axis()
 
@@ -5108,8 +5298,8 @@ class VRHEED_App(QMainWindow):
         cv2.imwrite(path, self.last_raw_frame)
         # Also save colorized display frame and the settings that produced it
         base = os.path.splitext(path)[0]
-        if self._last_display_frame is not None:
-            cv2.imwrite(base + "_display.png", self._last_display_frame)
+        if self._last_f8 is not None:
+            cv2.imwrite(base + "_display.png", self._build_rec_frame(self._last_f8))
         try:
             with open(base + "_meta.txt", 'w') as f:
                 for key, val in self._collect_metadata():
@@ -5132,7 +5322,7 @@ class VRHEED_App(QMainWindow):
             self.statusBar().showMessage("Recording stopped.", 4000)
         else:
             # Start recording — ask for file path first
-            if self._last_display_frame is None:
+            if self._last_f8 is None:
                 QMessageBox.warning(self, "Record", "No frame available yet.")
                 return
             default_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S_")
@@ -5142,7 +5332,7 @@ class VRHEED_App(QMainWindow):
             if not path:
                 return
             self._remember_dir(path)
-            h, w = self._last_display_frame.shape[:2]
+            h, w = self._last_f8.shape[:2]
             fps  = max(self.actual_fps, 1.0)
             ext  = os.path.splitext(path)[1].lower()
             fourcc = cv2.VideoWriter_fourcc(*('mp4v' if ext == '.mp4' else 'MJPG'))

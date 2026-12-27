@@ -72,9 +72,12 @@ def resample_uniform(times, values):
     v = np.asarray(values, dtype=np.float64)
     if t.size < 8 or t.size != v.size:
         return None
-    order = np.argsort(t)
-    t, v = t[order], v[order]
-    dt = float(np.median(np.diff(t)))
+    diffs = np.diff(t)
+    if np.any(diffs < 0):
+        order = np.argsort(t)
+        t, v = t[order], v[order]
+        diffs = np.diff(t)
+    dt = float(np.median(diffs))
     if not np.isfinite(dt) or dt <= 0:
         return None
     span = t[-1] - t[0]
@@ -361,7 +364,7 @@ def damped_sine_fit(times, values, f0=None, fmin=0.01, fmax=2.0):
 # longer smoothing window costs no timing bias.  A point that cannot be timed
 # against a real plateau or trough is reported as NaN, never guessed.
 
-def smooth_derivative(times, values, window_s=0.3, polyorder=2):
+def smooth_derivative(times, values, window_s=0.3, polyorder=2, _resampled=None):
     """Savitzky-Golay smoothed trace and its time derivative.
 
     The filter is centred, so it adds no phase lag.  The window is the odd
@@ -373,7 +376,7 @@ def smooth_derivative(times, values, window_s=0.3, polyorder=2):
     """
     if not _HAVE_SCIPY:
         return None
-    r = resample_uniform(times, values)
+    r = _resampled if _resampled is not None else resample_uniform(times, values)
     if r is None:
         return None
     tu, vu, fs = r
@@ -637,7 +640,7 @@ def mme_cycles(times, values, smooth_s=0.3, open_s=None, flat_frac=0.10,
     if not _HAVE_SCIPY:
         return {}
     r = resample_uniform(times, values)
-    sd = smooth_derivative(times, values, smooth_s)
+    sd = smooth_derivative(times, values, smooth_s, _resampled=r) if r is not None else None
     if r is None or sd is None:
         return {}
     tu, vu, fs = r
@@ -1495,7 +1498,7 @@ def ga_desorption_pulses(times, values, flux_ga_mls=None, open_s=None,
     theta_bl = float(theta_bl_ml) if theta_bl_ml and float(theta_bl_ml) > 0 else 2.4
 
     r = resample_uniform(times, values)
-    sd = smooth_derivative(times, values, smooth_s)
+    sd = smooth_derivative(times, values, smooth_s, _resampled=r) if r is not None else None
     if r is None or sd is None:
         return {}
     tu, vu, fs = r

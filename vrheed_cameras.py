@@ -480,6 +480,10 @@ class CameraBackend:
         if h <= 0 or w <= 0:
             return frame
         view = frame[:h, :w].reshape(h // n, n, w // n, n)
+        if np.issubdtype(frame.dtype, np.integer):
+            # Integer accumulation avoids promoting the whole frame to float64
+            # while keeping exact truncating-mean semantics.
+            return (view.sum(axis=(1, 3), dtype=np.uint32) // (n * n)).astype(frame.dtype)
         return view.mean(axis=(1, 3)).astype(frame.dtype)
 
     # -- controls (all best-effort; never raise) ---------------------------
@@ -528,6 +532,10 @@ class CameraBackend:
         return []
 
     def set_resolution(self, width, height):
+        pass
+
+    def refresh_ranges(self):
+        """Re-query dynamic control ranges (e.g. max FPS after exposure/binning)."""
         pass
 
     def open_native_dialog(self):
@@ -798,6 +806,13 @@ class SpinnakerBackend(CameraBackend):
                 self._meta[label] = str(getattr(self._cam, feat).GetValue())
             except Exception:
                 pass
+        self._guard("frame rate enable", self._set_feature,
+                    "AcquisitionFrameRateEnable", True)
+        self.refresh_ranges()
+
+    def refresh_ranges(self):
+        if self._cam is None:
+            return
         for attr, dest in (("Gain", "gain_range"),
                            ("ExposureTime", "exposure_range_ms"),
                            ("AcquisitionFrameRate", "frame_rate_range")):
@@ -806,11 +821,10 @@ class SpinnakerBackend(CameraBackend):
                 lo, hi = float(node.GetMin()), float(node.GetMax())
                 if dest == "exposure_range_ms":
                     lo, hi = lo / 1000.0, hi / 1000.0     # SDK works in us
-                setattr(self, dest, (lo, hi))
+                if np.isfinite(lo) and np.isfinite(hi) and hi > lo:
+                    setattr(self, dest, (lo, hi))
             except Exception:
                 pass
-        self._guard("frame rate enable", self._set_feature,
-                    "AcquisitionFrameRateEnable", True)
 
     def _set_feature(self, name, value):
         node = getattr(self._cam, name)
