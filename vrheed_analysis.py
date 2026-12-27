@@ -2152,7 +2152,7 @@ def gaussian_fit(x, y):
 
     try:
         p, _ = curve_fit(
-            _gauss, x, y, p0=[amp0, cen0, sig0, off0], maxfev=4000,
+            _gauss, x, y, p0=[amp0, cen0, sig0, off0], maxfev=400,
             bounds=([0.0, float(x.min()), 1e-6, -np.inf],
                     [np.inf, float(x.max()), float(np.ptp(x)) or np.inf, np.inf]))
     except (RuntimeError, ValueError, TypeError):

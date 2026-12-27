@@ -258,6 +258,12 @@ PLAY_TICK_MS = 15
 # than anyone reads the numbers.
 FFT_REFRESH_S = 0.25
 
+# Time-trace and horizontal-slice redraw periods.  Every queued frame is still
+# measured into the history buffers; only the Qt/PyQtGraph repaints are capped
+# so the GUI thread stays responsive at high frame rates or playback speeds.
+PLOT_REFRESH_S  = 0.10    # ~10 Hz time-trace redraw
+SLICE_REFRESH_S = 0.20    # ~5 Hz slice profile / FWHM / streak redraw
+
 # MME cycle analysis refresh period.  It walks the whole selection with a
 # hinge fit per point; once a second is plenty during a live growth.
 MME_REFRESH_S = 1.0
@@ -528,6 +534,18 @@ class VRHEED_App(QMainWindow):
         self._last_fft_time  = 0.0
         self._fft_dirty      = True
 
+        # Throttled plot / slice redraw state
+        self._last_plot_time   = 0.0
+        self._last_slice_time  = 0.0
+        self._slice_dirty      = True
+        self._last_meas_frame  = None
+        self._last_time_ylabel = None
+        self._last_deriv_ylabel = None
+        self._region_timer = QTimer(self)
+        self._region_timer.setSingleShot(True)
+        self._region_timer.setInterval(150)
+        self._region_timer.timeout.connect(self._on_region_settled)
+
         # MME shutter-cycle analysis (active ROI only).  The result is
         # recomputed at most every MME_REFRESH_S, and once more shortly after
         # the selection or a setting stops changing (self._mme_timer), so it
@@ -594,7 +612,7 @@ class VRHEED_App(QMainWindow):
     def _setup_ui(self):
         pg.setConfigOption('background', '#2c3e50')
         pg.setConfigOption('foreground', 'w')
-        pg.setConfigOption('antialias', True)
+        pg.setConfigOption('antialias', False)
 
         # Create the status bar up front.  Creating it lazily inside a handler
         # makes every widget jump a few pixels the first time a message fires.
@@ -655,15 +673,19 @@ class VRHEED_App(QMainWindow):
         slice_ctrl_lay.setContentsMargins(4, 2, 4, 0)
         self.slice_logy_cb = QCheckBox("Log Y")
         self.slice_fit_cb = QCheckBox("Gaussian fit")
-        self.slice_fit_cb.setChecked(True)
+        self.slice_fit_cb.setChecked(False)
         self.slice_fit_cb.setToolTip(
             "Fit a Gaussian-on-a-pedestal to each ROI profile.\n"
-            "Sub-pixel and far less noise-sensitive than half-maximum\n"
-            "crossings; falls back to half-max when the fit fails.")
+            "Sub-pixel and less noise-sensitive than half-maximum crossings;\n"
+            "off by default for faster live updates (uses fast half-max FWHM).")
         self.slice_streak_cb = QCheckBox("Mark streaks")
         self.slice_streak_cb.setToolTip(
             "Detect every streak in the active ROI profile and report their\n"
             "mean separation, which feeds the Lattice tab.")
+        self.slice_fit_cb.toggled.connect(
+            lambda *_: self._update_slice_plot(force=True))
+        self.slice_streak_cb.toggled.connect(
+            lambda *_: self._update_slice_plot(force=True))
         slice_ctrl_lay.addWidget(self.slice_logy_cb)
         slice_ctrl_lay.addWidget(self.slice_fit_cb)
         slice_ctrl_lay.addWidget(self.slice_streak_cb)
@@ -798,12 +820,21 @@ class VRHEED_App(QMainWindow):
         self.show_fft_cb = QCheckBox("FFT")
         self.show_fft_cb.setChecked(True)
         self.show_fft_cb.setToolTip(
-            "Show the FFT spectrum panel.  Hiding it only hides the plot: the\n"
-            "growth-rate numbers in Growth Metrics are still computed.")
+            "Show and compute the FFT spectrum and oscillation metrics.\n"
+            "Untick to hide the FFT panel and skip FFT computation during\n"
+            "MME, desorption, or high-speed playback.")
+        self.sine_fit_cb = QCheckBox("Sine fit")
+        self.sine_fit_cb.setChecked(False)
+        self.sine_fit_cb.setToolTip(
+            "Fit a damped sine wave to the selected region for rate\n"
+            "uncertainty and 1/e decay time (τ).  Off by default to keep\n"
+            "live acquisition responsive.")
+        self.sine_fit_cb.toggled.connect(self._on_sine_fit_toggled)
         time_ctrl2.addWidget(self.time_deriv_cb)
         time_ctrl2.addWidget(self.time_mme_cb)
         time_ctrl2.addWidget(self.time_desorb_cb)
         time_ctrl2.addWidget(self.show_fft_cb)
+        time_ctrl2.addWidget(self.sine_fit_cb)
         time_ctrl2.addStretch()
 
         # The three plots share a vertical splitter, so the operator can give
@@ -902,7 +933,7 @@ class VRHEED_App(QMainWindow):
         self.plot_fft.setMinimumHeight(70)
         fp.addWidget(self.plot_fft)
         self.plot_splitter.addWidget(fft_pane)
-        self.show_fft_cb.toggled.connect(self.fft_pane.setVisible)
+        self.show_fft_cb.toggled.connect(self._on_fft_toggled)
         self.plot_splitter.setSizes([400, 0, 300])
         self.dash_splitter.addWidget(self.plot_splitter)
         self.dash_splitter.setStretchFactor(0, 0)
@@ -1879,6 +1910,7 @@ class VRHEED_App(QMainWindow):
             "Reports the rate with its fit uncertainty, the 1/e decay time of\n"
             "the oscillation amplitude, and the thickness deposited over the\n"
             "selection.")
+        self.fit_label.setVisible(False)
         met_grid.addWidget(self.fit_label, 5, 0, 1, 4)
 
         self.mme_label = QLabel("")
@@ -2845,9 +2877,14 @@ class VRHEED_App(QMainWindow):
             if latest is None:
                 return
             self._render_frame(*latest)
-            if self.histories:
+            now = time.monotonic()
+            if self.histories and (
+                    self._fft_dirty
+                    or (now - self._last_plot_time) >= PLOT_REFRESH_S):
                 self._update_plots()
-            if self.roi_boxes:
+            if self.roi_boxes and (
+                    self._slice_dirty
+                    or (now - self._last_slice_time) >= SLICE_REFRESH_S):
                 self._update_slice_plot()
         except Exception as e:
             self._log_once("frame pipeline", e)
@@ -2900,28 +2937,57 @@ class VRHEED_App(QMainWindow):
         # Frame averaging (display, and optionally measurement)
         avg = self._averaged_frame(frame)
         meas_frame = avg if self.avg_measure_cb.isChecked() else frame
+        self._last_meas_frame = meas_frame
 
-        # ROI processing — measurement uses the full raw frame (zoom is display-only)
+        # ROI processing — measurement uses the full raw frame (zoom is display-only).
+        # Compute only what this ROI actually records or tracks on every frame;
+        # horizontal slice profiles, Gaussian FWHM fits and streak detection run
+        # at SLICE_REFRESH_S in _update_slice_plot unless tracked as a metric.
         fh_full, fw_full = frame.shape[:2]
         record = (not self.paused) and self._ensure_origin_ready(t)
-        for i, roi in enumerate(self.roi_boxes):
-            bx = roi['box']
-            fx1 = max(0, int(bx[0] * fw_full));  fy1 = max(0, int(bx[1] * fh_full))
-            fx2 = min(fw_full, int(bx[2] * fw_full))
-            fy2 = min(fh_full, int(bx[3] * fh_full))
-
-            bundle = None
-            if fx2 > fx1 and fy2 > fy1:
+        if record:
+            for i, roi in enumerate(self.roi_boxes):
+                bx = roi['box']
+                fx1 = max(0, int(bx[0] * fw_full));  fy1 = max(0, int(bx[1] * fh_full))
+                fx2 = min(fw_full, int(bx[2] * fw_full))
+                fy2 = min(fh_full, int(bx[3] * fh_full))
+                if fx2 <= fx1 or fy2 <= fy1:
+                    continue
                 sub = meas_frame[fy1:fy2, fx1:fx2]
-                bundle = self._measure_roi(roi, sub, fx1)
-            self._roi_cache[i] = bundle
+                metric = roi.get('metric', 'mean')
+                track = roi.get('track', 'off')
 
-            if record and bundle is not None:
-                value = bundle['values'].get(roi.get('metric', 'mean'))
-                if value is not None and np.isfinite(value):
-                    self.histories[i].append(float(value))
-                    self.times[i].append(t - self._t_origin)
-                self._apply_tracking(roi, bundle)
+                if metric in ('mean', 'max', 'min', 'sum', 'std') and track == 'off':
+                    if metric == 'mean':
+                        value = float(sub.mean())
+                    elif metric == 'max':
+                        value = float(sub.max())
+                    elif metric == 'min':
+                        value = float(sub.min())
+                    elif metric == 'sum':
+                        value = float(sub.sum())
+                    else:
+                        value = float(sub.std())
+                    if np.isfinite(value):
+                        self.histories[i].append(value)
+                        self.times[i].append(t - self._t_origin)
+                elif metric not in ('fwhm', 'coh', 'pos', 'spacing'):
+                    base = va.roi_metrics(sub)
+                    if base is not None:
+                        value = base.get(metric)
+                        if value is not None and np.isfinite(value):
+                            self.histories[i].append(float(value))
+                            self.times[i].append(t - self._t_origin)
+                        self._apply_tracking(roi, {'values': base})
+                else:
+                    bundle = self._measure_roi(roi, sub, fx1)
+                    self._roi_cache[i] = bundle
+                    if bundle is not None:
+                        value = bundle['values'].get(metric)
+                        if value is not None and np.isfinite(value):
+                            self.histories[i].append(float(value))
+                            self.times[i].append(t - self._t_origin)
+                        self._apply_tracking(roi, bundle)
 
         self.frame_count += 1
         return avg, t
@@ -3174,6 +3240,8 @@ class VRHEED_App(QMainWindow):
             self._fft_cache.pop(idx)
 
         now = time.monotonic()
+        self._last_plot_time = now
+        want_fft = self.show_fft_cb.isChecked()
         do_fft = (force or self._fft_dirty
                   or (now - self._last_fft_time) >= FFT_REFRESH_S)
         if do_fft:
@@ -3197,13 +3265,16 @@ class VRHEED_App(QMainWindow):
             pen   = pg.mkPen(color=color, width=1)
 
             # Apply BG subtraction and/or normalization
-            plot_data = data.copy()
-            if self.time_bg_cb.isChecked():
-                plot_data = plot_data - float(plot_data.min())
-            if self.time_norm_cb.isChecked() and len(plot_data) > 1:
-                peak = float(np.abs(plot_data).max())
-                if peak != 0:
-                    plot_data = plot_data / peak
+            if self.time_bg_cb.isChecked() or self.time_norm_cb.isChecked():
+                plot_data = data.copy()
+                if self.time_bg_cb.isChecked():
+                    plot_data = plot_data - float(plot_data.min())
+                if self.time_norm_cb.isChecked() and len(plot_data) > 1:
+                    peak = float(np.abs(plot_data).max())
+                    if peak != 0:
+                        plot_data = plot_data / peak
+            else:
+                plot_data = data
 
             if i not in self.time_curves:
                 self.time_curves[i] = self.plot_time.plot(x=t_sec, y=plot_data, pen=pen)
@@ -3229,74 +3300,87 @@ class VRHEED_App(QMainWindow):
                 else:
                     self.deriv_curves[i].setData(x=dt_, y=dd_)
 
-            if do_fft:
-                # Region bounds are seconds; find them in this ROI's own timeline.
-                if sel_hi > sel_lo:
-                    i_s = int(np.searchsorted(t_sec, sel_lo, side='left'))
-                    i_e = int(np.searchsorted(t_sec, sel_hi, side='right'))
-                else:
-                    i_s, i_e = 0, data.size
-                sub_v = data[i_s:i_e]
-                sub_t = t_sec[i_s:i_e]
-                if sub_v.size < 16:
-                    sub_v, sub_t = data, t_sec
-
-                rate, mag, freq = va.compute_growth_rate(
-                    sub_v, times=sub_t,
-                    fmin=self.fmin_spin.value(), fmax=self.fmax_spin.value())
-                self._fft_cache[i] = (rate, mag, freq, sub_t, sub_v)
-
-            cached = self._fft_cache.get(i)
-            if cached is None:
-                continue
-            rate, mag, freq, sub_t, sub_v = cached
-
-            if freq is not None:
-                fpen = pg.mkPen(color=color, width=1, style=Qt.SolidLine)
-                if i not in self.fft_curves:
-                    self.fft_curves[i] = self.plot_fft.plot(
-                        x=freq, y=mag, pen=fpen, fillLevel=0,
-                        brush=pg.mkBrush(*color, 40))
-                elif do_fft:
-                    self.fft_curves[i].setData(x=freq, y=mag)  # fast C++ update
-
-                # Peak marker — dot + vertical line at detected growth rate
-                peak_mag = float(mag[np.argmin(np.abs(freq - rate))]) if rate > 0 else 0.0
-                if i not in self.peak_markers:
-                    self.peak_markers[i] = pg.ScatterPlotItem(
-                        x=[rate], y=[peak_mag], size=12,
-                        pen=pg.mkPen('w', width=1),
-                        brush=pg.mkBrush(*color))
-                    self.plot_fft.addItem(self.peak_markers[i])
-                elif do_fft:
-                    self.peak_markers[i].setData(x=[rate], y=[peak_mag])
-
-            if i == self.active_roi or (self.active_roi == -1 and i == 0):
+            if want_fft:
                 if do_fft:
-                    self._update_metric_panel(i, rate, sub_t, sub_v)
+                    # Region bounds are seconds; find them in this ROI's own timeline.
+                    if sel_hi > sel_lo:
+                        i_s = int(np.searchsorted(t_sec, sel_lo, side='left'))
+                        i_e = int(np.searchsorted(t_sec, sel_hi, side='right'))
+                    else:
+                        i_s, i_e = 0, data.size
+                    sub_v = data[i_s:i_e]
+                    sub_t = t_sec[i_s:i_e]
+                    if sub_v.size < 16:
+                        sub_v, sub_t = data, t_sec
+
+                    rate, mag, freq = va.compute_growth_rate(
+                        sub_v, times=sub_t,
+                        fmin=self.fmin_spin.value(), fmax=self.fmax_spin.value())
+                    self._fft_cache[i] = (rate, mag, freq, sub_t, sub_v)
+
+                cached = self._fft_cache.get(i)
+                if cached is None:
+                    continue
+                rate, mag, freq, sub_t, sub_v = cached
+
+                if freq is not None:
+                    fpen = pg.mkPen(color=color, width=1, style=Qt.SolidLine)
+                    if i not in self.fft_curves:
+                        self.fft_curves[i] = self.plot_fft.plot(
+                            x=freq, y=mag, pen=fpen, fillLevel=0,
+                            brush=pg.mkBrush(*color, 40))
+                    elif do_fft:
+                        self.fft_curves[i].setData(x=freq, y=mag)  # fast C++ update
+
+                    # Peak marker — dot + vertical line at detected growth rate
+                    peak_mag = float(mag[np.argmin(np.abs(freq - rate))]) if rate > 0 else 0.0
+                    if i not in self.peak_markers:
+                        self.peak_markers[i] = pg.ScatterPlotItem(
+                            x=[rate], y=[peak_mag], size=12,
+                            pen=pg.mkPen('w', width=1),
+                            brush=pg.mkBrush(*color))
+                        self.plot_fft.addItem(self.peak_markers[i])
+                    elif do_fft:
+                        self.peak_markers[i].setData(x=[rate], y=[peak_mag])
+
+                if i == self.active_roi or (self.active_roi == -1 and i == 0):
+                    if do_fft:
+                        self._update_metric_panel(i, rate, sub_t, sub_v)
+                    metrics_shown = True
+            elif i == self.active_roi or (self.active_roi == -1 and i == 0):
                 metrics_shown = True
 
         if not metrics_shown:
             self.active_roi_label.setText("Metrics: no ROIs yet")
 
-        # Y label follows whatever the ROIs are tracking.
+        # Y label follows whatever the ROIs are tracking; only call setLabel
+        # when the text actually changes to avoid per-tick Qt axis relayouts.
         keys = {r.get('metric', 'mean') for r in self.roi_boxes}
         ylabel = (ROI_METRIC_LABEL[next(iter(keys))] if len(keys) == 1
                   else "Mixed metrics")
-        self.plot_time.setLabel('left', ylabel)
+        if ylabel != self._last_time_ylabel:
+            self._last_time_ylabel = ylabel
+            self.plot_time.setLabel('left', ylabel)
         if self.time_deriv_cb.isChecked():
-            self.plot_deriv.setLabel('left', f"d/dt of {ylabel.lower()} (per s)")
+            deriv_ylabel = f"d/dt of {ylabel.lower()} (per s)"
+            if deriv_ylabel != self._last_deriv_ylabel:
+                self._last_deriv_ylabel = deriv_ylabel
+                self.plot_deriv.setLabel('left', deriv_ylabel)
 
+        y_rescaled = self.time_norm_cb.isChecked() or self.time_bg_cb.isChecked()
         if self.time_mme_cb.isChecked():
+            prev_mme_key = self._mme_key
             self._refresh_mme()
-            # Redrawn with the spectra (4 Hz), so markers follow a live,
-            # normalized trace without re-creating items every frame.
-            if do_fft:
+            # Only redraw markers here if _refresh_mme didn't already draw them
+            # AND the y-axis transform (Normalize / Subtract BG) or force
+            # requires repositioning them.
+            if self._mme_key == prev_mme_key and (force or (do_fft and y_rescaled)):
                 self._draw_mme_markers()
 
         if self.time_desorb_cb.isChecked():
+            prev_desorb_key = self._desorb_key
             self._refresh_desorb()
-            if do_fft:
+            if self._desorb_key == prev_desorb_key and (force or (do_fft and y_rescaled)):
                 self._draw_desorb_markers()
 
         # Extend the x range only when data reaches 90% of the right edge, and
@@ -3325,19 +3409,23 @@ class VRHEED_App(QMainWindow):
             for k in ('mls', 'angs', 'nmmin', 'umhr', 'period'):
                 self.metric_labels[k].setText("---")
 
-        # Peak counting and the damped-sine fit both walk the whole selection,
-        # which can be tens of thousands of points.  Twice a second is far
-        # faster than the numbers change and keeps the frame loop cheap.
+        # Peak counting and (when enabled) the damped-sine fit walk the whole
+        # selection.  Twice a second is faster than the numbers change and keeps
+        # the frame loop cheap; the nonlinear damped-sine fit is opt-in via
+        # sine_fit_cb because it can stall on non-oscillatory traces.
         now = time.monotonic()
         if now - self._last_stat_time > 0.5:
             self._last_stat_time = now
             self._stat_cache = va.oscillation_stats(
                 sub_t, sub_v, fmin=self.fmin_spin.value(),
                 fmax=self.fmax_spin.value())
-            self._fit_cache = va.damped_sine_fit(
-                sub_t, sub_v, f0=rate if rate > 0 else None,
-                fmin=self.fmin_spin.value(), fmax=self.fmax_spin.value())
-            self._update_fit_label(sub_t)
+            if self.sine_fit_cb.isChecked():
+                self._fit_cache = va.damped_sine_fit(
+                    sub_t, sub_v, f0=rate if rate > 0 else None,
+                    fmin=self.fmin_spin.value(), fmax=self.fmax_spin.value())
+                self._update_fit_label(sub_t)
+            else:
+                self._fit_cache = {}
 
         st = self._stat_cache
         if st:
@@ -3386,14 +3474,39 @@ class VRHEED_App(QMainWindow):
             f"· R² = {fit['r2']:.3f} · {thickness:.1f} Å over "
             f"{duration:.0f} s ({fit['n_periods']:.1f} periods)")
 
+    def _on_fft_toggled(self, on):
+        self.fft_pane.setVisible(on)
+        if on:
+            self._fft_dirty = True
+            self._last_stat_time = 0.0
+            if self.histories:
+                self._update_plots(force=True)
+
+    def _on_sine_fit_toggled(self, on):
+        self.fit_label.setVisible(on)
+        if not on:
+            self._fit_cache = {}
+            self.fit_label.setText("")
+            return
+        self._fft_dirty = True
+        self._last_stat_time = 0.0
+        if self.histories:
+            self._update_plots(force=True)
+
     def _on_region_changed(self):
         # Store in absolute seconds; per-ROI sample indices are computed in
-        # _update_plots against each ROI's own timestamps.
+        # _update_plots against each ROI's own timestamps.  Debounce the
+        # heavy FFT/stat/fit recompute so dragging the region stays fluid.
         lo, hi = self.region.getRegion()
         self.selected_range = (lo, hi)
         self.deriv_region.setRegion((lo, hi))
         self._schedule_mme()
         self._schedule_desorb()
+        self._fft_dirty = True
+        if self.histories:
+            self._region_timer.start()
+
+    def _on_region_settled(self):
         if self.histories:
             self._update_plots(force=True)
 
@@ -4458,13 +4571,19 @@ class VRHEED_App(QMainWindow):
             roi['box'] = self._sanitize_box([bx[0], bx[1], nx, ny])
 
     def _on_mouse_up(self, *_):
+        moved = self.drag_mode in ('move', 'resize', 'slice_line')
         if self.drag_mode == 'create' and self.temp_box:
             b = self.temp_box
             if abs(b[2] - b[0]) > 5 and abs(b[3] - b[1]) > 5:
                 x1, y1 = self._disp_to_norm(min(b[0], b[2]), min(b[1], b[3]))
                 x2, y2 = self._disp_to_norm(max(b[0], b[2]), max(b[1], b[3]))
                 self._add_roi(self._sanitize_box([x1, y1, x2, y2]))
+                moved = True
         self.drag_mode, self.temp_box = None, None
+        if moved:
+            self._slice_dirty = True
+            if self.roi_boxes and self._last_meas_frame is not None:
+                self._update_slice_plot(force=True)
 
     def _add_roi(self, box, slice_y=0.5, metric=None, track=None):
         idx = len(self.roi_boxes)
@@ -4477,6 +4596,7 @@ class VRHEED_App(QMainWindow):
         self.histories[idx] = deque(maxlen=self._history_maxlen())
         self.times[idx]     = deque(maxlen=self._history_maxlen())
         self.active_roi = idx
+        self._slice_dirty = True
         self._sync_metric_combo()
         # Give the FFT selector a sensible default window on the first ROI.
         if idx == 0:
@@ -4674,7 +4794,14 @@ class VRHEED_App(QMainWindow):
     # Slice plot, FWHM, streaks and lattice readout
     # -----------------------------------------------------------------------
 
-    def _update_slice_plot(self):
+    def _update_slice_plot(self, force=False):
+        now = time.monotonic()
+        if not force and not self._slice_dirty and (
+                now - self._last_slice_time) < SLICE_REFRESH_S:
+            return
+        self._last_slice_time = now
+        self._slice_dirty = False
+
         current = set(range(len(self.roi_boxes)))
         # Remove stale curves/items
         for idx in set(self.slice_curves) - current:
@@ -4682,6 +4809,22 @@ class VRHEED_App(QMainWindow):
         for idx in set(self.fwhm_items) - current:
             for item in self.fwhm_items.pop(idx).values():
                 self.plot_slice.removeItem(item)
+
+        src = self._last_meas_frame
+        if src is None:
+            src = self.last_raw_frame
+        if src is not None:
+            fh_full, fw_full = src.shape[:2]
+            for i, roi in enumerate(self.roi_boxes):
+                bx = roi['box']
+                fx1 = max(0, int(bx[0] * fw_full));  fy1 = max(0, int(bx[1] * fh_full))
+                fx2 = min(fw_full, int(bx[2] * fw_full))
+                fy2 = min(fh_full, int(bx[3] * fh_full))
+                if fx2 > fx1 and fy2 > fy1:
+                    sub = src[fy1:fy2, fx1:fx2]
+                    self._roi_cache[i] = self._measure_roi(roi, sub, fx1)
+                else:
+                    self._roi_cache[i] = None
 
         for i in range(len(self.roi_boxes)):
             bundle = self._roi_cache.get(i)
