@@ -254,15 +254,16 @@ FRAME_QUEUE_SIZE = 16
 PLAY_TICK_MS = 15
 
 # Spectrum / metric panel refresh period.  The FFT of a 30 min trace for every
-# ROI costs more than the whole frame pipeline; four times a second is faster
-# than anyone reads the numbers.
-FFT_REFRESH_S = 0.25
+# ROI costs more than the whole frame pipeline; twice a second is faster than
+# anyone reads the numbers and leaves headroom when running alongside Py4000/Nova.
+FFT_REFRESH_S = 0.50
 
-# Time-trace and horizontal-slice redraw periods.  Every queued frame is still
-# measured into the history buffers; only the Qt/PyQtGraph repaints are capped
-# so the GUI thread stays responsive at high frame rates or playback speeds.
-PLOT_REFRESH_S  = 0.10    # ~10 Hz time-trace redraw
-SLICE_REFRESH_S = 0.20    # ~5 Hz slice profile / FWHM / streak redraw
+# Display, time-trace and horizontal-slice redraw periods.  Every queued frame
+# is still measured into the history buffers; only the Qt/PyQtGraph repaints
+# are capped so VRHEED stays light alongside other lab apps.
+RENDER_REFRESH_S = 0.05   # ~20 fps camera preview repaint
+PLOT_REFRESH_S   = 0.20   # ~5 Hz time-trace redraw
+SLICE_REFRESH_S  = 0.25   # ~4 Hz slice profile / FWHM / streak redraw
 
 # Ga desorption & substrate-temperature thermometry refresh and marker styles:
 # A (Ga open), F (Ga close), D (droplet depletion -> bilayer onset), G (bare).
@@ -674,7 +675,8 @@ class VRHEED_App(QMainWindow):
         self._last_fft_time  = 0.0
         self._fft_dirty      = True
 
-        # Throttled plot / slice redraw state
+        # Throttled plot / slice / display redraw state
+        self._last_render_time = 0.0
         self._last_plot_time   = 0.0
         self._last_slice_time  = 0.0
         self._slice_dirty      = True
@@ -725,10 +727,10 @@ class VRHEED_App(QMainWindow):
         self._restore_settings()
         self._init_camera()
 
-        # UI refresh at ~60 fps — reads from frame_queue, updates display + plots
+        # UI refresh at ~30 Hz — drains every queued frame, caps GUI repaints
         self.ui_timer = QTimer(self)
         self.ui_timer.timeout.connect(self._ui_loop)
-        self.ui_timer.start(16)
+        self.ui_timer.start(33)
 
         # Playback timer for file mode (started only when a video is open)
         self.play_timer = QTimer(self)
@@ -2113,7 +2115,7 @@ class VRHEED_App(QMainWindow):
         # once, with the ROIs misplaced, before the first new frame arrives.
         self._drain_frame_queue()
         self._start_acquisition()
-        self.ui_timer.start(16)
+        self.ui_timer.start(33)
         self._update_binning_note()
         note = (" Calibration K rescaled." if self._lattice_K is not None
                 else f" Pixel pitch on the Lattice tab is now {n}× larger.")
@@ -2891,16 +2893,22 @@ class VRHEED_App(QMainWindow):
                 latest = self._process_frame(frame, t)
             if latest is None:
                 return
-            self._render_frame(*latest)
             now = time.monotonic()
-            if self.histories and (
-                    self._fft_dirty
-                    or (now - self._last_plot_time) >= PLOT_REFRESH_S):
-                self._update_plots()
-            if self.show_slice_cb.isChecked() and self.roi_boxes and (
-                    self._slice_dirty
-                    or (now - self._last_slice_time) >= SLICE_REFRESH_S):
-                self._update_slice_plot()
+            minimized = self.isMinimized()
+            if self.is_recording or (
+                    not minimized
+                    and (now - self._last_render_time) >= RENDER_REFRESH_S):
+                self._last_render_time = now
+                self._render_frame(*latest)
+            if not minimized:
+                if self.histories and (
+                        self._fft_dirty
+                        or (now - self._last_plot_time) >= PLOT_REFRESH_S):
+                    self._update_plots()
+                if self.show_slice_cb.isChecked() and self.roi_boxes and (
+                        self._slice_dirty
+                        or (now - self._last_slice_time) >= SLICE_REFRESH_S):
+                    self._update_slice_plot()
         except Exception as e:
             self._log_once("frame pipeline", e)
 
