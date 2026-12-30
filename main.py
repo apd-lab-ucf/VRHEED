@@ -947,8 +947,19 @@ class VRHEED_App(QMainWindow):
             "Show and compute the FFT spectrum and oscillation metrics.\n"
             "Untick to hide the FFT panel and skip FFT computation during\n"
             "MME, desorption, or high-speed playback.")
+        self.desorb_species_combo = QComboBox()
+        self.desorb_species_combo.addItem("Ga", "Ga")
+        self.desorb_species_combo.addItem("Al", "Al")
+        self.desorb_species_combo.setFixedWidth(48)
+        self.desorb_species_combo.setToolTip(
+            "Select Ga or Al for III-desorb thermometry.\n"
+            "Switches the Desorb tab's Arrhenius preset and active flux\n"
+            "between Ga (GaN) and Al (AlN / Al polishing).")
+        self.desorb_species_combo.currentIndexChanged.connect(
+            self._on_desorb_species_changed)
         time_ctrl2.addWidget(self.time_mme_cb)
         time_ctrl2.addWidget(self.time_desorb_cb)
+        time_ctrl2.addWidget(self.desorb_species_combo)
         time_ctrl2.addWidget(self.show_fft_cb)
         time_ctrl2.addStretch()
 
@@ -3626,6 +3637,39 @@ class VRHEED_App(QMainWindow):
                     self._update_simple_mme()
         self._on_desorb_param_changed()
 
+    def _on_desorb_species_changed(self, *_):
+        if self._updating_preset:
+            return
+        sp = self.desorb_species_combo.currentData() or 'Ga'
+        cur_preset = va.GA_DESORB_PRESET_MAP.get(
+            self.desorb_preset_combo.currentData(), {})
+        want_preset = 'aln_droplet' if sp == 'Al' else 'heying_droplet'
+
+        # Update preset when current preset is for the other species (preserve Custom)
+        if cur_preset.get('species') not in (None, sp):
+            pi = self.desorb_preset_combo.findData(want_preset)
+            if pi >= 0:
+                self.desorb_preset_combo.setCurrentIndex(pi)
+
+        # Move the active binary flux between Φ_Ga and Φ_Al so switching works
+        # immediately without manually zeroing the other spinbox.
+        fga = self.desorb_flux_spin.value()
+        fal = self.desorb_flux_al_spin.value()
+        self._updating_preset = True
+        try:
+            if sp == 'Al' and fal <= 0.0 and fga > 0.0:
+                self.desorb_flux_al_spin.setValue(fga)
+                self.desorb_flux_spin.setValue(0.0)
+            elif sp == 'Ga' and fga <= 0.0 and fal > 0.0:
+                self.desorb_flux_spin.setValue(fal)
+                self.desorb_flux_al_spin.setValue(0.0)
+        finally:
+            self._updating_preset = False
+
+        self._on_coupled_flux_changed()
+        if self.time_desorb_cb.isChecked():
+            self._refresh_desorb(force=True)
+
     def _on_desorb_preset_changed(self, *_):
         if self._updating_preset:
             return
@@ -3645,6 +3689,11 @@ class VRHEED_App(QMainWindow):
                 mi = self.desorb_mode_combo.findData(preset['mode'])
                 if mi >= 0:
                     self.desorb_mode_combo.setCurrentIndex(mi)
+            sp = preset.get('species')
+            if sp and hasattr(self, 'desorb_species_combo'):
+                si = self.desorb_species_combo.findData(sp)
+                if si >= 0:
+                    self.desorb_species_combo.setCurrentIndex(si)
         finally:
             self._updating_preset = False
         self._on_desorb_param_changed()
