@@ -1915,12 +1915,32 @@ class VRHEED_App(QMainWindow):
         self.desorb_rate_value.setToolTip(
             "Measured Ga desorption rate in ML/s (hover or see line below for\n"
             "nm/min and per-stage droplet / bilayer durations).")
+        self.desorb_tdes_title = QLabel("t_des (s):")
+        self.desorb_tdes_value = QLabel("---")
+        self.desorb_tdes_value.setStyleSheet(
+            "color:#1abc9c;font-weight:bold;font-size:11pt;")
+        self.desorb_tdes_value.setToolTip(
+            "Raw desorption time G − F (after III shutter closes until bare\n"
+            "surface recovers; or τ_BL = G − D in bilayer mode).")
+        self.desorb_total_title = QLabel("Total (s):")
+        self.desorb_total_value = QLabel("---")
+        self.desorb_total_value.setStyleSheet(
+            "color:#f1c40f;font-weight:bold;font-size:11pt;")
+        self.desorb_total_value.setToolTip(
+            "Raw total pulse duration G − A (from III shutter open to bare\n"
+            "surface recovery).  Hover for per-pulse A / F / D / G timestamps.")
         met_grid.addWidget(self.desorb_temp_title, 8, 0)
         met_grid.addWidget(self.desorb_temp_value, 8, 1)
         met_grid.addWidget(self.desorb_rate_title, 8, 2)
         met_grid.addWidget(self.desorb_rate_value, 8, 3)
+        met_grid.addWidget(self.desorb_tdes_title, 9, 0)
+        met_grid.addWidget(self.desorb_tdes_value, 9, 1)
+        met_grid.addWidget(self.desorb_total_title, 9, 2)
+        met_grid.addWidget(self.desorb_total_value, 9, 3)
         self._desorb_headline = (self.desorb_temp_title, self.desorb_temp_value,
-                                 self.desorb_rate_title, self.desorb_rate_value)
+                                 self.desorb_rate_title, self.desorb_rate_value,
+                                 self.desorb_tdes_title, self.desorb_tdes_value,
+                                 self.desorb_total_title, self.desorb_total_value)
         for w in self._desorb_headline:
             w.setVisible(False)
 
@@ -1929,10 +1949,10 @@ class VRHEED_App(QMainWindow):
         self.desorb_label.setWordWrap(True)
         self.desorb_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.desorb_label.setToolTip(
-            "Ga desorption pulse summary for the selected region.\n"
-            "File ▸ Export Ga desorption writes every pulse with 1σ uncertainties.")
+            "Ga/Al desorption pulse summary for the selected region.\n"
+            "File ▸ Export III desorption writes every pulse with 1σ uncertainties.")
         self.desorb_label.setVisible(False)
-        met_grid.addWidget(self.desorb_label, 9, 0, 1, 4)
+        met_grid.addWidget(self.desorb_label, 10, 0, 1, 4)
 
         # Label showing which ROI drives the metrics panel and FFT peak dot
         self.active_roi_label = QLabel("Metrics: no ROIs yet")
@@ -3872,9 +3892,12 @@ class VRHEED_App(QMainWindow):
         self._update_desorb_label(i, res, metric, err_msg)
         self._draw_desorb_markers()
 
-    def _set_desorb_headline(self, temp_txt, rate_txt):
+    def _set_desorb_headline(self, temp_txt, rate_txt,
+                             tdes_txt="---", total_txt="---"):
         self.desorb_temp_value.setText(temp_txt)
         self.desorb_rate_value.setText(rate_txt)
+        self.desorb_tdes_value.setText(tdes_txt)
+        self.desorb_total_value.setText(total_txt)
 
     def _update_desorb_label(self, i, res, metric, err_msg=None):
         fga_active = self._desorb_flux_mls() > 0.0
@@ -3940,8 +3963,6 @@ class VRHEED_App(QMainWindow):
                 f"{self.ml_spin.value():.3f} Å)")
         else:
             r_head = "unresolved"
-        self._set_desorb_headline(t_head, r_head)
-
         def pm(key):
             v = np.array([p[key] for p in pulses], dtype=np.float64)
             v = v[np.isfinite(v)]
@@ -3949,6 +3970,34 @@ class VRHEED_App(QMainWindow):
                 return "---"
             return (f"{v.mean():.2f} ± {v.std():.2f} s" if v.size > 1
                     else f"{v.mean():.2f} s")
+
+        def pm_arr(vals):
+            v = np.asarray(vals, dtype=np.float64)
+            v = v[np.isfinite(v)]
+            if v.size == 0:
+                return "---"
+            return (f"{v.mean():.2f} ± {v.std():.2f}" if v.size > 1
+                    else f"{v.mean():.2f}")
+
+        tdes_vals = [p['t_des'] if np.isfinite(p['t_des']) else p['t_bilayer']
+                     for p in pulses]
+        tot_vals = [p['G'] - p['A'] if (np.isfinite(p['G']) and np.isfinite(p['A']))
+                    else float('nan') for p in pulses]
+        self._set_desorb_headline(t_head, r_head,
+                                  pm_arr(tdes_vals), pm_arr(tot_vals))
+        pulse_lines = []
+        for k, p in enumerate(pulses):
+            a, f, d, g = p['A'], p['F'], p['D'], p['G']
+            tot = g - a if (np.isfinite(g) and np.isfinite(a)) else float('nan')
+            td = p['t_des'] if np.isfinite(p['t_des']) else p['t_bilayer']
+            def _f(val):
+                return f"{val:.2f}" if np.isfinite(val) else "—"
+            pulse_lines.append(
+                f"#{k + 1}: A={_f(a)}  F={_f(f)}  D={_f(d)}  G={_f(g)} s  "
+                f"(open={_f(p['t_open'])} s, desorb={_f(td)} s, total={_f(tot)} s)")
+        tip = "Raw pulse timestamps (s):\n" + "\n".join(pulse_lines[:15])
+        self.desorb_tdes_value.setToolTip(tip)
+        self.desorb_total_value.setToolTip(tip)
 
         regimes = {p['regime'] for p in pulses if p['regime'] != 'unresolved'}
         reg_txt = ("droplet" if regimes == {'droplet'}
@@ -3981,7 +4030,9 @@ class VRHEED_App(QMainWindow):
                     f"slope dt_des/dt_open = {sf['slope']:.3f} "
                     f"(R² = {sf['r2']:.3f})")
         if res['mode'] == 'flux':
-            parts.append(f"open {pm('t_open')} · desorb {pm('t_des')}")
+            tot_txt = pm_arr(tot_vals)
+            tot_part = f" · total {tot_txt} s" if tot_txt != "---" else ""
+            parts.append(f"open {pm('t_open')} · desorb {pm('t_des')}{tot_part}")
             if (res.get('open_method') == 'detected'
                     and not any(p['regime'] == 'droplet' for p in pulses)):
                 parts.append("F detected (set recipe III open if droplets formed)")
@@ -4067,6 +4118,9 @@ class VRHEED_App(QMainWindow):
             if np.isfinite(tc):
                 td_line = f"\n{td:.1f} s" if np.isfinite(td) else ""
                 s = f"{tc:.1f} °C{td_line}"
+                color = DESORB_TEMP_COLOR
+            elif np.isfinite(td):
+                s = f"{td:.1f} s"
                 color = DESORB_TEMP_COLOR
             else:
                 s = "T_sub\n?"
